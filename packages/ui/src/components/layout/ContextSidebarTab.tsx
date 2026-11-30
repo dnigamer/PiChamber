@@ -286,6 +286,27 @@ export const ContextPanelContent: React.FC = () => {
       return sum + cost;
     }, 0);
 
+    // Session totals: summed across every assistant message that reported usage, so the
+    // panel can show what the whole conversation consumed rather than just the last turn.
+    const sessionTokenTotals = assistantMessages.reduce(
+      (acc, message) => {
+        const breakdown = extractTokenBreakdown(message);
+        acc.input += breakdown.input;
+        acc.output += breakdown.output;
+        acc.reasoning += breakdown.reasoning ?? 0;
+        acc.cacheRead += breakdown.cacheRead;
+        acc.cacheWrite += breakdown.cacheWrite;
+        return acc;
+      },
+      { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    );
+    // Uses the same semantics as the per-turn rate: `input` excludes the cached portion,
+    // so the denominator is input + cache read + cache write.
+    const sessionCacheHitRate = computeCacheHitRate({
+      input: sessionTokenTotals.input,
+      cache: { read: sessionTokenTotals.cacheRead, write: sessionTokenTotals.cacheWrite },
+    });
+
     const latestModel = (contextMessage?.info?.model as { providerID?: string; modelID?: string } | undefined) ?? null;
     const providerModel = resolveProviderAndModel(
       providers as ProviderLike[],
@@ -339,6 +360,8 @@ export const ContextPanelContent: React.FC = () => {
       tokenBreakdown,
       usagePercent,
       cacheHitRate,
+      sessionTokenTotals,
+      sessionCacheHitRate,
       totalAssistantCost,
       contextLimit,
       contextWindowTokens,
@@ -439,6 +462,36 @@ export const ContextPanelContent: React.FC = () => {
               {
                 label: "Cache hit",
                 value: viewModel.cacheHitRate.hasInput ? viewModel.cacheHitRate.percent : null,
+                format: 'percent',
+              },
+            ] as const).map((item) => (
+              <div key={item.label}>
+                <div className="typography-micro text-subtle-foreground">{item.label}</div>
+                <div className="mt-0.5 typography-ui-label tabular-nums text-foreground">
+                  {item.value !== null && item.value !== undefined
+                    ? item.format === 'percent'
+                      ? `${item.value.toFixed(1)}%`
+                      : formatNumber(item.value)
+                    : '—'}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* ── Session totals ── */}
+        <div className="mb-5 rounded-lg bg-[var(--surface-elevated)]/70 px-4 py-3.5">
+          <div className="typography-micro text-muted-foreground mb-2.5">{"Session totals"}</div>
+          <div className="grid grid-cols-3 gap-x-4 gap-y-2.5">
+            {([
+              { label: "Input", value: viewModel.sessionTokenTotals.input, format: 'count' },
+              { label: "Output", value: viewModel.sessionTokenTotals.output, format: 'count' },
+              { label: "Reasoning", value: viewModel.sessionTokenTotals.reasoning, format: 'count' },
+              { label: "Cache read", value: viewModel.sessionTokenTotals.cacheRead, format: 'count' },
+              { label: "Cache write", value: viewModel.sessionTokenTotals.cacheWrite, format: 'count' },
+              {
+                label: "Cache hit",
+                value: viewModel.sessionCacheHitRate.hasInput ? viewModel.sessionCacheHitRate.percent : null,
                 format: 'percent',
               },
             ] as const).map((item) => (
