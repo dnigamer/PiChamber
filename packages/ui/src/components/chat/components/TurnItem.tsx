@@ -8,7 +8,7 @@ import TurnAssistantBlock from './TurnAssistantBlock';
 import TurnPluginArtifacts from './TurnPluginArtifacts';
 import TurnWorkingHeader from './TurnWorkingHeader';
 import { partitionTurnNotices } from '../lib/turns/placeTurnNotices';
-import { resolveTurnActivityDisclosure } from './turnActivityDisclosure';
+import { KEEP_ACTIVITY_EXPANDED_BY_DEFAULT, resolveTurnActivityDisclosure } from './turnActivityDisclosure';
 import { summarizeTurnActivity } from '../lib/turns/summarizeTurnActivity';
 
 interface TurnItemProps {
@@ -103,6 +103,7 @@ const TurnItem: React.FC<TurnItemProps> = ({
             hasFinalText,
             previousHadFinalText,
             hasNewActivity,
+            keepExpanded: KEEP_ACTIVITY_EXPANDED_BY_DEFAULT,
         });
 
         autoCollapsedActivityRef.current = next.wasAutoCollapsed;
