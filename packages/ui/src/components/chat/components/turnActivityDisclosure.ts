@@ -7,6 +7,11 @@ interface TurnActivityDisclosureInput {
     hasFinalText: boolean;
     previousHadFinalText: boolean;
     hasNewActivity: boolean;
+    /**
+     * Keep the activity open once a turn finishes instead of auto-collapsing it.
+     * A manual toggle from the user still wins, so collapsing by hand sticks.
+     */
+    keepExpanded?: boolean;
 }
 
 interface TurnActivityDisclosureResult {
@@ -24,13 +29,16 @@ export const resolveTurnActivityDisclosure = ({
     hasFinalText,
     previousHadFinalText,
     hasNewActivity,
+    keepExpanded = false,
 }: TurnActivityDisclosureInput): TurnActivityDisclosureResult => {
     if (!hasActivity) {
         return { isExpanded, wasAutoCollapsed, resetUserToggle: false };
     }
 
+    // When activity stays open after completion there is nothing to auto-collapse,
+    // so the final-output transition no longer overrides the user's choice.
     const finalOutputStarted = showWorkingStatus && hasFinalText && !previousHadFinalText;
-    if (finalOutputStarted) {
+    if (finalOutputStarted && !keepExpanded) {
         return {
             isExpanded: false,
             wasAutoCollapsed: true,
@@ -40,6 +48,10 @@ export const resolveTurnActivityDisclosure = ({
 
     if (userToggled) {
         return { isExpanded, wasAutoCollapsed, resetUserToggle: false };
+    }
+
+    if (keepExpanded) {
+        return { isExpanded: true, wasAutoCollapsed: false, resetUserToggle: false };
     }
 
     if (hasNewActivity && wasAutoCollapsed) {
@@ -56,3 +68,12 @@ export const resolveTurnActivityDisclosure = ({
 
     return { isExpanded, wasAutoCollapsed, resetUserToggle: false };
 };
+
+/**
+ * Fork default: finished turns keep their thinking and tool calls open, so nothing
+ * has to be expanded by hand. Set PI_CHAMBER_KEEP_ACTIVITY_EXPANDED=0 to restore the
+ * upstream auto-collapse behaviour without touching code.
+ */
+export const KEEP_ACTIVITY_EXPANDED_BY_DEFAULT =
+    (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env
+        ?.PICHAMBER_KEEP_ACTIVITY_EXPANDED !== '0';
