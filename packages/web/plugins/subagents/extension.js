@@ -25,6 +25,8 @@ export const ERROR_CAP = 2_000;
 export const ACTIVITY_LIMIT = 40;
 export const ACTIVITY_TEXT_CAP = 400;
 export const UPDATE_INTERVAL_MS = 250;
+/** The levels Pi's `--thinking` flag accepts. */
+const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const KILL_DELAY_MS = 5_000;
 const BUNDLED_AGENTS_DIR = fileURLToPath(new URL('./agents/', import.meta.url));
 const DEFAULT_STATE = Object.freeze({ on: true });
@@ -39,6 +41,15 @@ const sessionIdOf = (ctx) => {
   }
 };
 
+/** One entry of `tasks` or `chain`: a task plus optional per-run overrides. */
+const runItemProperties = () => ({
+  agent: { type: 'string' },
+  task: { type: 'string' },
+  cwd: { type: 'string' },
+  model: { type: 'string', description: "Overrides the agent's model for this step." },
+  thinking: { type: 'string', enum: THINKING_LEVELS, description: "Overrides the agent's thinking level for this step." },
+});
+
 const PARAMETERS = {
   type: 'object',
   properties: {
@@ -49,7 +60,7 @@ const PARAMETERS = {
       description: 'Parallel mode: [{agent, task}]',
       items: {
         type: 'object',
-        properties: { agent: { type: 'string' }, task: { type: 'string' }, cwd: { type: 'string' } },
+        properties: runItemProperties(),
         required: ['agent', 'task'],
       },
     },
@@ -58,17 +69,42 @@ const PARAMETERS = {
       description: 'Chain mode: [{agent, task}] run in order; {previous} is the prior output',
       items: {
         type: 'object',
-        properties: { agent: { type: 'string' }, task: { type: 'string' }, cwd: { type: 'string' } },
+        properties: runItemProperties(),
         required: ['agent', 'task'],
       },
     },
     agentScope: { type: 'string', enum: ['user', 'project', 'both'], description: 'Default "user". "both" adds project agents.' },
     confirmProjectAgents: { type: 'boolean', description: 'Ask before running project agents. Default true.' },
     cwd: { type: 'string', description: 'Working directory (single mode)' },
+    model: {
+      type: 'string',
+      description: 'Model for this run: "provider/id", optionally with a ":<thinking level>" suffix. Default: the agent\'s own model, else this session\'s.',
+    },
+    thinking: {
+      type: 'string',
+      enum: THINKING_LEVELS,
+      description: 'Thinking level for this run. Default: the agent\'s own, else this session\'s level when neither the agent nor this run picks a model.',
+    },
   },
 };
 
 // ---------------------------------------------------------------- agents
+
+const isThinkingLevel = (value) => typeof value === 'string' && THINKING_LEVELS.includes(value);
+
+/** A level Pi accepts, or `undefined` so the caller's default applies. */
+const normalizeThinking = (value) => (isThinkingLevel(value) ? value : undefined);
+
+/** Split "provider/id:high" into its model and its thinking level. */
+const splitModelThinking = (value) => {
+  if (typeof value !== 'string') return { model: undefined, thinking: undefined };
+  const text = value.trim();
+  if (!text) return { model: undefined, thinking: undefined };
+  const colon = text.lastIndexOf(':');
+  const level = colon > 0 ? text.slice(colon + 1) : '';
+  if (isThinkingLevel(level)) return { model: text.slice(0, colon), thinking: level };
+  return { model: text, thinking: undefined };
+};
 
 const parseToolList = (value) => {
   const raw = Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : [];
@@ -102,6 +138,7 @@ export const loadAgentsFromDir = (dir, source) => {
       description: frontmatter.description,
       tools: parseToolList(frontmatter.tools),
       model: typeof frontmatter.model === 'string' ? frontmatter.model : undefined,
+      thinking: normalizeThinking(frontmatter.thinking),
       systemPrompt: body ?? '',
       source,
       filePath,
@@ -201,8 +238,8 @@ export const summarizeToolCall = (name, args = {}) => {
 const emptyUsage = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 });
 
 /** A run keeps private process state beside the public, compact fields. */
-const createRun = ({ agent, agentSource = 'unknown', task, step, status = 'queued', model }) => ({
-  agent, agentSource, task, step, status, model,
+const createRun = ({ agent, agentSource = 'unknown', task, step, status = 'queued', model, thinking }) => ({
+  agent, agentSource, task, step, status, model, thinking,
   usage: emptyUsage(),
   activity: [],
   lastText: '',
@@ -224,6 +261,7 @@ const publicRun = (run) => {
     ...(run.step !== undefined ? { step: run.step } : {}),
     status: run.status,
     ...(run.model ? { model: run.model } : {}),
+    ...(run.thinking ? { thinking: run.thinking } : {}),
     usage: { ...run.usage },
     activity: run.activity.slice(),
     output: clipBytes(run.lastText, OUTPUT_CAP).text,
@@ -347,6 +385,26 @@ const mapWithConcurrencyLimit = async (items, concurrency, fn) => {
 };
 
 /**
+ * A run's model and thinking level: the call's own choices, then the agent
+ * file's, then the dispatching session's.
+ *
+ * A model may arrive as "provider/id:high"; Pi reads that suffix as a level,
+ * so it is split off here and kept for display. A run that pins a model takes
+ * no session level, since another model may not support it (as upstream).
+ */
+export const resolveRunConfig = (agent, overrides, dispatch = {}) => {
+  const asked = splitModelThinking(overrides.model);
+  const own = splitModelThinking(agent.model);
+  const model = asked.model ?? own.model ?? dispatch.model;
+  const thinking = normalizeThinking(overrides.thinking)
+    ?? normalizeThinking(agent.thinking)
+    ?? asked.thinking
+    ?? own.thinking
+    ?? (asked.model || own.model ? undefined : normalizeThinking(dispatch.thinkingLevel));
+  return { model, thinking };
+};
+
+/**
  * Build the extension. Tests inject `spawn`, agent folders, the temp root,
  * and timings; the default export uses the real ones.
  */
@@ -359,14 +417,14 @@ export const createSubagentsExtension = ({
   updateIntervalMs = UPDATE_INTERVAL_MS,
   killDelayMs = KILL_DELAY_MS,
 } = {}) => {
-  const runAgent = async ({ run, agent, defaultCwd, cwd, dispatch, signal, changed }) => {
+  const runAgent = async ({ run, agent, defaultCwd, cwd, dispatch, signal, changed, overrides = {} }) => {
     if (!agent) return run;
     const args = ['--mode', 'json', '-p', '--no-session'];
-    const model = agent.model ?? dispatch.model;
+    const { model, thinking } = resolveRunConfig(agent, overrides, dispatch);
     if (model) args.push('--model', model);
-    if (!agent.model && dispatch.thinkingLevel) args.push('--thinking', dispatch.thinkingLevel);
+    if (thinking) args.push('--thinking', thinking);
     if (agent.tools?.length) args.push('--tools', agent.tools.join(','));
-    run.model = model;
+    Object.assign(run, { model, thinking });
 
     let tmp = null;
     try {
@@ -478,6 +536,7 @@ export const createSubagentsExtension = ({
     const description = [
       'Hand tasks to sub-agents that work in their own context.',
       'Modes: single (agent + task), parallel (tasks, max 8), chain (in order; {previous} is the prior output).',
+      'Each run may pin `model` ("provider/id", or "provider/id:<thinking level>") and `thinking` (off, minimal, low, medium, high, xhigh, max); otherwise the agent\'s file sets the model, then this session.',
       bundledNames.length ? `Agents: ${bundledNames.join(', ')}, plus any in ${shortenPath(userAgentsDir ?? path.join(getAgentDir(), 'agents'))}.` : '',
       `agentScope "both" adds project agents from ${CONFIG_DIR_NAME}/agents.`,
     ].filter(Boolean).join(' ');
@@ -512,7 +571,11 @@ export const createSubagentsExtension = ({
           };
         }
 
-        const requested = hasChain ? params.chain : hasTasks ? params.tasks : [{ agent: params.agent, task: params.task, cwd: params.cwd }];
+        const requested = hasChain
+          ? params.chain
+          : hasTasks
+            ? params.tasks
+            : [{ agent: params.agent, task: params.task, cwd: params.cwd, model: params.model, thinking: params.thinking }];
 
         if (agentScope !== 'user' && (params.confirmProjectAgents ?? true) && ctx.hasUI && !ctx.isProjectTrusted?.()) {
           const projectAgents = [...new Set(requested.map((r) => r.agent))]
@@ -558,7 +621,9 @@ export const createSubagentsExtension = ({
           }
           return { run, agent };
         };
-        const start = ({ run, agent }, item) => runAgent({ run, agent, defaultCwd, cwd: item.cwd, dispatch, signal, changed });
+        const start = ({ run, agent }, item) => runAgent({
+          run, agent, defaultCwd, cwd: item.cwd, dispatch, signal, changed, overrides: item,
+        });
 
         try {
           if (mode === 'chain') {

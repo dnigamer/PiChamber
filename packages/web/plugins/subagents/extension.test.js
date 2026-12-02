@@ -9,6 +9,7 @@ import defaultExtension, {
   ACTIVITY_LIMIT,
   createSubagentsExtension,
   discoverAgents,
+  resolveRunConfig,
   summarizeToolCall,
   TOOL_NAME,
 } from './extension.js';
@@ -291,5 +292,75 @@ describe('subagents extension', () => {
     const pi = fakePi();
     defaultExtension(pi);
     expect(pi.tools[0].description).toMatch(/scout, planner, reviewer, worker|planner, reviewer, scout, worker/);
+  });
+
+  it("resolves a run's model and level: the call, the agent file, the session", () => {
+    const session = { model: 'sess/main', thinkingLevel: 'high' };
+    expect(resolveRunConfig({}, {}, session)).toEqual({ model: 'sess/main', thinking: 'high' });
+    expect(resolveRunConfig({ model: 'a/b:low' }, {}, session)).toEqual({ model: 'a/b', thinking: 'low' });
+    expect(resolveRunConfig({ model: 'a/b' }, { thinking: 'minimal' }, session)).toEqual({ model: 'a/b', thinking: 'minimal' });
+    expect(resolveRunConfig({ thinking: 'off' }, {}, session)).toEqual({ model: 'sess/main', thinking: 'off' });
+    expect(resolveRunConfig({}, { model: 'c/d:max', thinking: 'low' }, session)).toEqual({ model: 'c/d', thinking: 'low' });
+    expect(resolveRunConfig({}, { thinking: 'nonsense' }, session)).toEqual({ model: 'sess/main', thinking: 'high' });
+  });
+
+  it('pins a model and a thinking level for one run', async () => {
+    const { run, calls } = await setup(() => ({ events: [assistant('ok')] }));
+    const result = await run({ agent: 'scout', task: 't', model: 'openai/gpt-5.4-mini', thinking: 'low' });
+    expect(calls[0].args).toEqual(expect.arrayContaining(['--model', 'openai/gpt-5.4-mini', '--thinking', 'low']));
+    expect(result.details.results[0]).toMatchObject({ model: 'openai/gpt-5.4-mini', thinking: 'low' });
+  });
+
+  it('takes a level from a model suffix and keeps the model clean', async () => {
+    const { run, calls } = await setup(() => ({ events: [assistant('ok')] }));
+    const result = await run({ agent: 'scout', task: 't', model: 'openai/gpt-5.4-mini:high' });
+    const valueAfter = (flag) => calls[0].args[calls[0].args.indexOf(flag) + 1];
+    expect(valueAfter('--model')).toBe('openai/gpt-5.4-mini');
+    expect(valueAfter('--thinking')).toBe('high');
+    expect(result.details.results[0]).toMatchObject({ model: 'openai/gpt-5.4-mini', thinking: 'high' });
+  });
+
+  it('prefers an explicit level over the one in the model suffix', async () => {
+    const { run, calls } = await setup(() => ({ events: [assistant('ok')] }));
+    const result = await run({ agent: 'scout', task: 't', model: 'openai/gpt-5.4-mini:low', thinking: 'max' });
+    expect(calls[0].args.filter((arg) => arg === '--thinking')).toEqual(['--thinking']);
+    expect(result.details.results[0].thinking).toBe('max');
+  });
+
+  it('inherits the session model and level only when the run pins no model', async () => {
+    const { run, calls } = await setup(() => ({ events: [assistant('ok')] }));
+    const ctx = { model: { provider: 'sess', id: 'main' }, thinkingLevel: 'medium' };
+    const valueAfter = (args, flag) => args[args.indexOf(flag) + 1];
+    await run({ agent: 'scout', task: 't' }, { ctx });
+    expect(valueAfter(calls[0].args, '--model')).toBe('sess/main');
+    expect(valueAfter(calls[0].args, '--thinking')).toBe('medium');
+    // The fixture's worker pins its own model, so the session's level is dropped.
+    await run({ agent: 'worker', task: 't' }, { ctx });
+    expect(valueAfter(calls[1].args, '--model')).toBe('user/model');
+    expect(calls[1].args).not.toContain('--thinking');
+  });
+
+  it('reads a thinking level from an agent file', async () => {
+    const { dirs, run, calls } = await setup(() => ({ events: [assistant('ok')] }));
+    await writeFile(join(dirs.user, 'quick.md'), '---\nname: quick\ndescription: quick agent\nthinking: minimal\n---\n\nQuick prompt\n');
+    const ctx = { model: { provider: 'sess', id: 'main' }, thinkingLevel: 'max' };
+    await run({ agent: 'quick', task: 't' }, { ctx });
+    expect(calls[0].args[calls[0].args.indexOf('--thinking') + 1]).toBe('minimal');
+  });
+
+  it('lets each parallel step pin its own model and level', async () => {
+    const { run, calls } = await setup((task) => ({ events: [assistant(`out ${task}`)] }));
+    await run({
+      tasks: [
+        { agent: 'scout', task: 'a', model: 'p/one' },
+        { agent: 'scout', task: 'b', model: 'p/two', thinking: 'minimal' },
+      ],
+    });
+    // Parallel runs spawn in whichever order each first yields, so match by task.
+    const callFor = (task) => calls.find((call) => call.args[call.args.length - 1] === `Task: ${task}`);
+    const valueAfter = (args, flag) => args[args.indexOf(flag) + 1];
+    expect(valueAfter(callFor('a').args, '--model')).toBe('p/one');
+    expect(valueAfter(callFor('b').args, '--model')).toBe('p/two');
+    expect(valueAfter(callFor('b').args, '--thinking')).toBe('minimal');
   });
 });
