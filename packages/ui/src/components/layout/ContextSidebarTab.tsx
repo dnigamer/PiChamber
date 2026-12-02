@@ -8,12 +8,12 @@ import { useConfigStore } from '@/stores/useConfigStore';
 import { useUIStore } from '@/stores/useUIStore';
 import { useSessionUIStore } from '@/sync/session-ui-store';
 import {
-  computeCacheHitRate,
   computePiContextWindowTokens,
   extractSessionMessageBreakdown,
   type DetailedTokenBreakdown,
   type PiUsageLike,
 } from '@/stores/utils/tokenUtils';
+import { summarizeSessionTokens, type TokenGroup } from './sessionTokenSummary';
 import { useSessions, useSessionMessageRecords } from '@/sync/sync-context';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { getSessionDisplayTitle } from '@/lib/chat/sessionTitle';
@@ -66,12 +66,8 @@ const EMPTY_BUCKETS: ContextBuckets = {
   other: 0,
 };
 
-const toNonNegativeNumber = (value: unknown): number => {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
-    return 0;
-  }
-  return value;
-};
+/** Label column, then the two figures right-aligned against each other. */
+const TOKEN_COLUMNS = { gridTemplateColumns: 'minmax(0, 1fr) max-content max-content' } as const;
 
 const extractTokenBreakdown = (message: SessionMessage): TokenBreakdown => extractSessionMessageBreakdown(message);
 
@@ -273,39 +269,11 @@ export const ContextPanelContent: React.FC = () => {
     const tokenBreakdown = contextMessage ? extractTokenBreakdown(contextMessage) : EMPTY_BREAKDOWN;
     const contextUsage = (contextMessage?.info as { usage?: PiUsageLike } | undefined)?.usage;
 
-    // Cache hit rate for the last assistant message. `input` is the non-cached portion
-    // (total input - cache.read - cache.write per Pi usage semantics),
-    // so hit rate = cache.read / (input + cache.read + cache.write).
-    const cacheHitRate = computeCacheHitRate({
-      input: tokenBreakdown.input,
-      cache: { read: tokenBreakdown.cacheRead, write: tokenBreakdown.cacheWrite },
-    });
-
-    const totalAssistantCost = assistantMessages.reduce((sum, message) => {
-      const cost = toNonNegativeNumber((message.info as { cost?: unknown }).cost);
-      return sum + cost;
-    }, 0);
-
-    // Session totals: summed across every assistant message that reported usage, so the
-    // panel can show what the whole conversation consumed rather than just the last turn.
-    const sessionTokenTotals = assistantMessages.reduce(
-      (acc, message) => {
-        const breakdown = extractTokenBreakdown(message);
-        acc.input += breakdown.input;
-        acc.output += breakdown.output;
-        acc.reasoning += breakdown.reasoning ?? 0;
-        acc.cacheRead += breakdown.cacheRead;
-        acc.cacheWrite += breakdown.cacheWrite;
-        return acc;
-      },
-      { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
-    );
-    // Uses the same semantics as the per-turn rate: `input` excludes the cached portion,
-    // so the denominator is input + cache read + cache write.
-    const sessionCacheHitRate = computeCacheHitRate({
-      input: sessionTokenTotals.input,
-      cache: { read: sessionTokenTotals.cacheRead, write: sessionTokenTotals.cacheWrite },
-    });
+    // Token totals for the whole session and for the turn the user is looking
+    // at. Pi emits one assistant message per model response, so a turn with
+    // tools spans several messages; the last message alone usually reports a
+    // fraction of what the last exchange cost.
+    const tokenSummary = summarizeSessionTokens(sessionMessages);
 
     const latestModel = (contextMessage?.info?.model as { providerID?: string; modelID?: string } | undefined) ?? null;
     const providerModel = resolveProviderAndModel(
@@ -359,10 +327,7 @@ export const ContextPanelContent: React.FC = () => {
       providerModel,
       tokenBreakdown,
       usagePercent,
-      cacheHitRate,
-      sessionTokenTotals,
-      sessionCacheHitRate,
-      totalAssistantCost,
+      tokenSummary,
       contextLimit,
       contextWindowTokens,
       hasUsage: contextUsage !== undefined,
@@ -390,6 +355,22 @@ export const ContextPanelContent: React.FC = () => {
     { key: 'tool', label: "Tool calls", value: viewModel.breakdown.tool, color: 'var(--status-warning)' },
     ...(viewModel.hasUsage ? [] : [{ key: 'other', label: "Other", value: viewModel.breakdown.other, color: 'var(--surface-muted-foreground)' }]),
   ];
+
+  const { lastTurn, session } = viewModel.tokenSummary;
+  const formatCacheHit = (group: TokenGroup): string => (
+    group.cacheHitRate.hasInput ? `${group.cacheHitRate.percent.toFixed(1)}%` : '—'
+  );
+  const tokenRows: Array<{ label: string; lastTurn: string; session: string }> = [
+    { label: "Input", lastTurn: formatNumber(lastTurn.tokens.input), session: formatNumber(session.tokens.input) },
+    { label: "Output", lastTurn: formatNumber(lastTurn.tokens.output), session: formatNumber(session.tokens.output) },
+    { label: "Reasoning", lastTurn: formatNumber(lastTurn.tokens.reasoning), session: formatNumber(session.tokens.reasoning) },
+    { label: "Cache read", lastTurn: formatNumber(lastTurn.tokens.cacheRead), session: formatNumber(session.tokens.cacheRead) },
+    { label: "Cache write", lastTurn: formatNumber(lastTurn.tokens.cacheWrite), session: formatNumber(session.tokens.cacheWrite) },
+    { label: "Cache hit", lastTurn: formatCacheHit(lastTurn), session: formatCacheHit(session) },
+    { label: "Cost", lastTurn: formatMoney(lastTurn.tokens.cost), session: formatMoney(session.tokens.cost) },
+  ];
+  // A turn spans several assistant messages, so name how many the figure covers.
+  const lastTurnLabel = lastTurn.messageCount > 1 ? `Last turn \u00b7 ${lastTurn.messageCount}` : "Last turn";
 
   return (
     <div className="h-full overflow-y-auto bg-background">
@@ -435,12 +416,11 @@ export const ContextPanelContent: React.FC = () => {
         </div>
 
         {/* ── Stat grid ── */}
-        <div className="mb-5 grid grid-cols-2 gap-2">
+        <div className="mb-5 grid grid-cols-3 gap-2">
           {([
             { label: "Messages", value: formatNumber(viewModel.messagesCount) },
             { label: "User", value: formatNumber(viewModel.userMessagesCount) },
             { label: "Assistant", value: formatNumber(viewModel.assistantMessagesCount) },
-            { label: "Cost", value: formatMoney(viewModel.totalAssistantCost) },
           ] as const).map((item) => (
             <div key={item.label} className="rounded-lg bg-[var(--surface-elevated)]/70 px-3 py-2.5">
               <div className="typography-micro text-subtle-foreground">{item.label}</div>
@@ -449,62 +429,18 @@ export const ContextPanelContent: React.FC = () => {
           ))}
         </div>
 
-        {/* ── Last turn tokens ── */}
+        {/* ── Token totals ── */}
         <div className="mb-5 rounded-lg bg-[var(--surface-elevated)]/70 px-4 py-3.5">
-          <div className="typography-micro text-muted-foreground mb-2.5">{"Last assistant message"}</div>
-          <div className="grid grid-cols-3 gap-x-4 gap-y-2.5">
-            {([
-              { label: "Input", value: viewModel.tokenBreakdown.input, format: 'count' },
-              { label: "Output", value: viewModel.tokenBreakdown.output, format: 'count' },
-              { label: "Reasoning", value: viewModel.tokenBreakdown.reasoning, format: 'count' },
-              { label: "Cache read", value: viewModel.tokenBreakdown.cacheRead, format: 'count' },
-              { label: "Cache write", value: viewModel.tokenBreakdown.cacheWrite, format: 'count' },
-              {
-                label: "Cache hit",
-                value: viewModel.cacheHitRate.hasInput ? viewModel.cacheHitRate.percent : null,
-                format: 'percent',
-              },
-            ] as const).map((item) => (
-              <div key={item.label}>
-                <div className="typography-micro text-subtle-foreground">{item.label}</div>
-                <div className="mt-0.5 typography-ui-label tabular-nums text-foreground">
-                  {item.value !== null && item.value !== undefined
-                    ? item.format === 'percent'
-                      ? `${item.value.toFixed(1)}%`
-                      : formatNumber(item.value)
-                    : '—'}
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-
-        {/* ── Session totals ── */}
-        <div className="mb-5 rounded-lg bg-[var(--surface-elevated)]/70 px-4 py-3.5">
-          <div className="typography-micro text-muted-foreground mb-2.5">{"Session totals"}</div>
-          <div className="grid grid-cols-3 gap-x-4 gap-y-2.5">
-            {([
-              { label: "Input", value: viewModel.sessionTokenTotals.input, format: 'count' },
-              { label: "Output", value: viewModel.sessionTokenTotals.output, format: 'count' },
-              { label: "Reasoning", value: viewModel.sessionTokenTotals.reasoning, format: 'count' },
-              { label: "Cache read", value: viewModel.sessionTokenTotals.cacheRead, format: 'count' },
-              { label: "Cache write", value: viewModel.sessionTokenTotals.cacheWrite, format: 'count' },
-              {
-                label: "Cache hit",
-                value: viewModel.sessionCacheHitRate.hasInput ? viewModel.sessionCacheHitRate.percent : null,
-                format: 'percent',
-              },
-            ] as const).map((item) => (
-              <div key={item.label}>
-                <div className="typography-micro text-subtle-foreground">{item.label}</div>
-                <div className="mt-0.5 typography-ui-label tabular-nums text-foreground">
-                  {item.value !== null && item.value !== undefined
-                    ? item.format === 'percent'
-                      ? `${item.value.toFixed(1)}%`
-                      : formatNumber(item.value)
-                    : '—'}
-                </div>
-              </div>
+          <div className="grid gap-x-3 gap-y-2.5" style={TOKEN_COLUMNS}>
+            <div className="typography-micro text-muted-foreground">{"Tokens"}</div>
+            <div className="text-right typography-micro text-subtle-foreground">{lastTurnLabel}</div>
+            <div className="text-right typography-micro text-subtle-foreground">{"Session"}</div>
+            {tokenRows.map((row) => (
+              <React.Fragment key={row.label}>
+                <div className="typography-micro text-subtle-foreground">{row.label}</div>
+                <div className="text-right typography-ui-label tabular-nums text-foreground">{row.lastTurn}</div>
+                <div className="text-right typography-ui-label tabular-nums text-foreground">{row.session}</div>
+              </React.Fragment>
             ))}
           </div>
         </div>

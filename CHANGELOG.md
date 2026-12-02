@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- **The context panel compares the last turn with the whole session.** It reported the last assistant message's tokens plus a session cost, so the conversation's own consumption was invisible — cache reads routinely exceed the per-turn figure by orders of magnitude. A token table now shows input, output, reasoning, cache read, cache write, cache hit rate and cost for both the last turn and the session. A turn is everything after the last user message: Pi emits one assistant message per model response, so a turn with tool calls spans several messages, and the last message alone reports a fraction of what the exchange cost. Cost moves from the stat grid into that table, where it can sit next to the turn's own figure.
+
 - **A sub-agent can run on a model or thinking level of its own.** The `subagent` tool took a model only from the agent's file, and a level only from the session, and only when that agent pinned no model, so an agent could not ask for a cheap GPT model or a cheaper effort for one task. A call now takes `model` (`provider/id`, or `provider/id:<level>`) and `thinking` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) for the whole call or for each entry of `tasks` and `chain`, and an agent file may set `thinking:`. The call's choices win, then the agent file's, then the session's; a run that pins a model still takes no session level, since another model may not support it. Run cards show the pinned model, and the tool describes both fields.
 
 ## [1.1.2] - 2026-12-08
