@@ -172,8 +172,13 @@ extension's tool of the same name is never drawn as the plugin's.
   its `LICENSE`). Runs `pi --mode json -p --no-session` children through the
   daemon's Pi CLI (`process.argv[1]`), so a sandboxed daemon's children stay
   in its sandbox. Bundled agents (`agents/*.md`) use the session's model and
-  are overridden by user or project agents of the same name. Details are the
-  compact `{ mode, agentScope, results }` shape the UI reads, with updates at
+  are overridden by user or project agents of the same name. A run may pin
+  its own `model` (`provider/id`, or `provider/id:<thinking level>`) and
+  `thinking`, on the call or on each entry of `tasks`/`chain`, and an agent
+  file may add a `thinking:` line. The call's choices win, then the agent
+  file's, then the session's; a run that pins a model takes no session level.
+  Details are the compact `{ mode, agentScope, results }` shape the UI reads,
+  each result carrying the `model` and `thinking` it ran with, with updates at
   most every 250 ms. `replaceable`, so a user's own `subagent` extension wins.
   State `on`, set by its composer toggle only (default on).
 

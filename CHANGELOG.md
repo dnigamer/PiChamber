@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- **A sub-agent can run on a model or thinking level of its own.** The `subagent` tool took a model only from the agent's file, and a level only from the session, and only when that agent pinned no model, so an agent could not ask for a cheap GPT model or a cheaper effort for one task. A call now takes `model` (`provider/id`, or `provider/id:<level>`) and `thinking` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) for the whole call or for each entry of `tasks` and `chain`, and an agent file may set `thinking:`. The call's choices win, then the agent file's, then the session's; a run that pins a model still takes no session level, since another model may not support it. Run cards show the pinned model, and the tool describes both fields.
+
 ## [1.1.2] - 2026-12-08
 
 A folder filter for the session list, a New session button for No folder, and a Nix flake for the desktop app, plus fixes for the desktop terminal on a remote server, Files at `/` and in sessions without a folder, deleting the open session, math in replies, untracked files in the Git panel on Windows, and sessions that would not open. Includes everything from 1.1.2-rc.1, 1.1.2-rc.2 and 1.1.2-rc.3.
