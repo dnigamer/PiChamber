@@ -3,6 +3,8 @@ import { constants } from 'node:fs';
 import { mkdir, open, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
+import { recordedPidLooksReused } from './process-start-time.js';
+
 const RETRYABLE_CODES = new Set(['EEXIST', 'EPERM', 'EACCES', 'EBUSY', 'EAGAIN']);
 const FRESH_LOCK_MS = 250;
 
@@ -102,7 +104,10 @@ export const withCrossProcessLock = async (
       if (!RETRYABLE_CODES.has(error?.code)) throw new CrossProcessLockError('LOCK_UNAVAILABLE');
       const observed = await readClaim(lockFile);
       if (observed.claim) {
-        if (isPidAlive(processLike, observed.claim.pid)) {
+        // A reused pid is not the claimant: it started after the claim was
+        // written. Holding the lock for it would time every later section out.
+        if (isPidAlive(processLike, observed.claim.pid)
+          && !(await recordedPidLooksReused(observed.claim.pid, observed.claim.claimedAt))) {
           if (Date.now() >= deadline) throw new CrossProcessLockError('LOCK_TIMEOUT');
           await wait(retryDelayMs);
           continue;

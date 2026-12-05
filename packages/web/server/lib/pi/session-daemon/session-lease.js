@@ -3,6 +3,7 @@ import { mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 
 import { readSmallRegularFile, withCrossProcessLock } from '../../server/cross-process-lock.js';
+import { recordedPidLooksReused } from '../../server/process-start-time.js';
 
 export class SessionLeaseError extends Error {
   constructor(code, message = 'The Pi session lease is unavailable.') {
@@ -122,8 +123,11 @@ const scopedLeaseHolder = async ({ canonicalAgentDir, name, sessionId, owner, pl
     if (!isValidLease(lease) || lease.sessionId !== sessionId || isOwnLease(lease, owner)) continue;
     // A sandbox daemon runs as this user, so its pid can be signalled. A
     // pid that answers EPERM (pid 1, another user's process) was written by
-    // sandboxed code to hold the session forever; it is not a holder.
-    if (isSignallablePid(processLike, lease.daemonPid)) return lease;
+    // sandboxed code to hold the session forever; it is not a holder. A pid
+    // that started after the lease was written is a reused one, so the daemon
+    // that wrote it is gone too.
+    if (isSignallablePid(processLike, lease.daemonPid)
+      && !(await recordedPidLooksReused(lease.daemonPid, lease.acquiredAt, { platform }))) return lease;
   }
   return null;
 };
@@ -157,7 +161,11 @@ export const acquireSessionLease = async ({
       if (error?.code !== 'ENOENT') throw new SessionLeaseError('LEASE_UNREADABLE');
     }
     if (isValidLease(current) && !isOwnLease(current, owner)) {
-      if (isPidAlive(processLike, current.daemonPid)) {
+      // A live pid only means some process holds it; a pid that started after
+      // the lease was written is a reused one, and its daemon is long gone.
+      // Without this the session stayed SESSION_IN_USE for good.
+      if (isPidAlive(processLike, current.daemonPid)
+        && !(await recordedPidLooksReused(current.daemonPid, current.acquiredAt, { platform }))) {
         return { acquired: false, owner: current };
       }
     }

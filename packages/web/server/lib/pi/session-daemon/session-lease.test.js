@@ -97,8 +97,32 @@ describe('session lease', () => {
     });
   });
 
-  it('allows different sessions to run in parallel', async () => {
+  // Linux reuses pids: a dead daemon's pid lives on in some unrelated
+  // process, so bare liveness let its lease hold the session for good.
+  it.skipIf(process.platform !== 'linux')('reclaims a lease whose daemon pid was reused by another process', async () => {
     const root = await mkdtemp(join(tmpdir(), 'pichamber-lease-'));
+    const agentDir = join(root, 'agent');
+    const cwd = join(root, 'project');
+    const sessionId = 'session-reused-pid';
+    const { file } = resolveSessionLeaseFile({ agentDir, cwd, sessionId });
+    await mkdir(join(file, '..'), { recursive: true });
+    // This live test process plays the unrelated process that inherited the
+    // pid: the lease claims to predate it by an hour.
+    await writeFile(file, JSON.stringify({
+      ...ownerA,
+      sessionId,
+      daemonId: 'daemon-gone',
+      daemonPid: process.pid,
+      acquiredAt: new Date(Date.now() - 3_600_000).toISOString(),
+    }));
+
+    await expect(acquireSessionLease({ agentDir, cwd, sessionId, owner: ownerB })).resolves.toMatchObject({
+      acquired: true,
+      lease: { daemonId: ownerB.daemonId },
+    });
+  });
+
+  it('allows different sessions to run in parallel', async () => {    const root = await mkdtemp(join(tmpdir(), 'pichamber-lease-'));
     const agentDir = join(root, 'agent');
     const cwd = join(root, 'project');
     await expect(acquireSessionLease({ agentDir, cwd, sessionId: 'a', owner: ownerA })).resolves.toMatchObject({

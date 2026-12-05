@@ -8,6 +8,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 
 import { resolvePiChamberDataDir } from '../../pichamber-data-dir.js';
 import { readSmallRegularFile } from '../../server/cross-process-lock.js';
+import { recordedPidLooksReused } from '../../server/process-start-time.js';
 import { resolveServerProfile } from '../../server/server-profile.js';
 import { isLocalSessionDaemonEndpoint } from './session-daemon.js';
 import { requestSessionDaemon, SessionDaemonClientError, subscribeSessionDaemon } from './ipc-client.js';
@@ -107,6 +108,16 @@ const isPidAlive = (processLike, pid) => {
     return true;
   } catch (error) {
     return error?.code === 'EPERM';
+  }
+};
+
+// A record that cannot say when it was written still cannot predate the moment
+// it appeared on disk, so its mtime is a safe "written at" fallback.
+const mtimeOf = async (file) => {
+  try {
+    return (await stat(file)).mtimeMs;
+  } catch {
+    return undefined;
   }
 };
 
@@ -720,7 +731,16 @@ export const createPiSessionDaemonSupervisor = ({
       }
 
       const staleState = await readState() ?? await readFailureState();
-      if (staleState && isPidAlive(processLike, staleState.pid)) {
+      // A live pid is not proof that this daemon survived: Linux reuses pids,
+      // and the sidecar that trusted bare liveness pinned the profile to an
+      // unrelated process and refused to start a daemon at all, reporting
+      // DAEMON_UNAVAILABLE on every session load until it was deleted by hand.
+      if (staleState && isPidAlive(processLike, staleState.pid)
+        && !(await recordedPidLooksReused(
+          staleState.pid,
+          typeof staleState.startedAt === 'string' ? staleState.startedAt : await mtimeOf(paths.stateFile),
+          { platform },
+        ))) {
         throw new PiSessionDaemonUnavailableError('DAEMON_UNAVAILABLE');
       }
       // A launcher this server spawned that is still running holds a daemon
