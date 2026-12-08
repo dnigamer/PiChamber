@@ -733,8 +733,10 @@ describe('Pi session daemon spike', () => {
     const endpoint = testDaemonEndpoint(root);
     const persistedSessionFile = join(root, 'persisted.jsonl');
     const namedSessionFile = join(root, 'named.jsonl');
+    const unnamedSessionFile = join(root, 'unnamed.jsonl');
     await writeFile(persistedSessionFile, `{"type":"session","id":"pi-session-persisted","cwd":"${root}"}\n`);
     await writeFile(namedSessionFile, `{"type":"session","id":"pi-session-named","cwd":"${root}"}\n`);
+    await writeFile(unnamedSessionFile, `{"type":"session","id":"pi-session-unnamed","cwd":"${root}"}\n`);
     const activeRuntime = new FakeRuntime({ cwd: root, session: new FakeSession('pi-session-active') });
     // A second session on its own runtime stays unnamed, so a guarded rename
     // has something to write.
@@ -760,6 +762,14 @@ describe('Pi session daemon spike', () => {
         id: 'pi-session-named',
         cwd: root,
         name: 'Stored title',
+        created: new Date('2026-01-01T00:00:00.000Z'),
+        modified: new Date('2026-01-01T00:00:01.000Z'),
+        messageCount: 1,
+        firstMessage: 'stored',
+      }, {
+        path: unnamedSessionFile,
+        id: 'pi-session-unnamed',
+        cwd: root,
         created: new Date('2026-01-01T00:00:00.000Z'),
         modified: new Date('2026-01-01T00:00:01.000Z'),
         messageCount: 1,
@@ -806,6 +816,47 @@ describe('Pi session daemon spike', () => {
       sessionId: 'pi-session-named', title: 'Generated', onlyIfUnnamed: true,
     })).resolves.toMatchObject({ result: { renamed: false } });
     expect(renamed).toEqual([{ sessionFile: persistedSessionFile, title: 'Persisted title' }]);
+    // A guarded rename of a non-resident session with no name does write: the
+    // guard must refuse only when a name exists, never unconditionally.
+    await expect(client.request('sessions.rename', {
+      sessionId: 'pi-session-unnamed', title: 'Generated', onlyIfUnnamed: true,
+    })).resolves.toMatchObject({ result: { renamed: true } });
+    expect(renamed).toEqual([
+      { sessionFile: persistedSessionFile, title: 'Persisted title' },
+      { sessionFile: unnamedSessionFile, title: 'Generated' },
+    ]);
+    await client.close();
+  });
+
+  it('publishes the raw frames a title tracker reads', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'pichamber-pi-daemon-title-frames-'));
+    const endpoint = testDaemonEndpoint(root);
+    const session = new FakeSession();
+    daemon = createSessionDaemon({ endpoint, credential, cwd: root, createRuntime: async () => ({ session, async dispose() {} }) });
+    await daemon.start();
+
+    const client = connectClient(endpoint);
+    await client.authenticate();
+    await client.request('sessions.create', { cwd: root });
+
+    // The server-side title tracker decides everything from these two raw
+    // shapes: the event name at `event`, the session at `payload.sessionId`,
+    // and the side of the conversation at `payload.role`/`payload.state`. A
+    // rename of either field would silently disable the whole feature, so pin
+    // them over a real socket rather than in a hand-built fixture.
+    const userStart = client.next((frame) => frame.event === 'assistant.message.start' && frame.payload?.role === 'user');
+    session.emit({ type: 'message_start', message: { role: 'user', timestamp: 0, content: 'Name this chat' } });
+    await expect(userStart).resolves.toMatchObject({
+      event: 'assistant.message.start',
+      payload: { role: 'user', sessionId: 'pi-session-1', directory: root },
+    });
+
+    const settled = client.next((frame) => frame.event === 'session.lifecycle' && frame.payload?.state === 'idle');
+    session.emit({ type: 'agent_settled' });
+    await expect(settled).resolves.toMatchObject({
+      event: 'session.lifecycle',
+      payload: { state: 'idle', sessionId: 'pi-session-1', directory: root },
+    });
     await client.close();
   });
 

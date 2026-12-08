@@ -271,6 +271,37 @@ describe('createSessionAutoTitler', () => {
     }
   });
 
+  it('does not rename when the daemon the job came from is no longer live', async () => {
+    const warn = captureWarns();
+    let live = true;
+    const pending = [];
+    const harness = createHarness({
+      isLive: () => live,
+      generate: () => new Promise((resolve) => { pending.push(resolve); }),
+    });
+    try {
+      await harness.titler.start();
+      harness.emit(userPrompt(1));
+      harness.emit(settle(2));
+      await flush();
+      expect(pending).toHaveLength(1);
+
+      // The daemon stops while its model call is in flight. A rename asked of
+      // it now would start the stopped project daemon again, which a title
+      // tracker must never cause, so the finished job is dropped instead.
+      live = false;
+      pending[0]({ text: 'Login crash fix' });
+      await flush();
+
+      expect(harness.calls('sessions.rename')).toEqual([]);
+      expect(warn.mock.calls.map(([entry]) => entry)).toEqual(['[session-titles] RUNTIME_GONE']);
+
+      await harness.titler.stop();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('starts only one eligibility probe for a chat', async () => {
     const probes = [];
     const harness = createHarness({

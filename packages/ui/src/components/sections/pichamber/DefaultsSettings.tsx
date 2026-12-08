@@ -255,7 +255,7 @@ export const DefaultsSettings: React.FC = () => {
             onChange={setAutoSessionTitles}
             label="Generate chat titles"
             ariaLabel="Generate chat titles"
-            info="Names each chat from its first prompt and reply, which are sent to the small model once per chat."
+            info="Sends this chat's first prompt and first reply to the small model once, to name it."
           />
         </SettingsInset>
 

@@ -105,13 +105,11 @@ export const createSessionAutoTitler = ({
   uiSettingsStore,
   settingsStore = createPiSettingsStore(),
   generate = generateWithSmallModel,
-  maxConcurrent = 1,
   maxQueue = DEFAULT_MAX_QUEUE,
   retryMs = 1_000,
 }) => {
-  // Accepted so a caller can state the intent; only 1 is honoured, because the
-  // worker deliberately drips one model call at a time.
-  void maxConcurrent;
+  // One model call at a time, deliberately: the worker drips its queue rather
+  // than fanning out, so this module has no concurrency knob.
   let stopped = false;
   let started = false;
   let unsubscribePool = null;
@@ -153,6 +151,14 @@ export const createSessionAutoTitler = ({
       const title = sanitizeGeneratedTitle(typeof result?.text === 'string' ? result.text : '');
       if (!title) {
         warn('TITLE_REJECTED');
+        return;
+      }
+      // `runtime.request` reaches `ensureStarted`, so a rename asked of a
+      // daemon that stopped while this job was queued or generating would
+      // start it again. The title is dropped instead: the chat keeps its
+      // derived title, and a later prompt can re-arm the attempt.
+      if (runtime.isLive?.() === false) {
+        warn('RUNTIME_GONE');
         return;
       }
       const rename = await runtime.request('sessions.rename', {

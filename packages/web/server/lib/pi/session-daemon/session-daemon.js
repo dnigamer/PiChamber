@@ -96,17 +96,20 @@ const textFromContent = (content) => (
 
 // An attachment reference carries no meaning in a title. `deriveSessionTitle`
 // drops it from a displayed title; title material drops it before a model
-// reads it.
-const attachmentReferencePattern = /\[(?:attachment|file|image|audio|video):[^\]]*\]/gi;
+// reads it. The payload is optional: `redactAttachmentPaths` rewrites a path to
+// the bare placeholder, and a bare one carries no text either.
+const attachmentReferencePattern = /\[(?:attachment|file|image|audio|video)(?::[^\]]*)?\]/gi;
 
-// One line of title material, capped on a word boundary so a truncated prompt
-// or reply never ends in the middle of a word.
+// One line of title material, capped so a truncated prompt or reply stays
+// readable: a word boundary when there is one, and otherwise a cut marked with
+// an ellipsis rather than silently ending mid-token.
 const capTitleText = (text, max = 2000) => {
   const collapsed = text.replace(/\s+/g, ' ').trim();
   if (collapsed.length <= max) return collapsed;
   const cut = collapsed.slice(0, max);
   const boundary = cut.lastIndexOf(' ');
-  return (boundary > 0 ? cut.slice(0, boundary) : cut).trimEnd();
+  if (boundary > 0) return cut.slice(0, boundary).trimEnd();
+  return `${collapsed.slice(0, max - 1)}…`;
 };
 
 // Marker so pi extensions can detect PiChamber without an extra dependency.
@@ -1911,8 +1914,9 @@ export function createSessionDaemon({
   );
 
   // Title material for the server's auto-title queue. A session that already
-  // has a name, has no user prompt, or has no assistant text after it is not
-  // eligible; only the first assistant reply with text counts.
+  // has a name, has no user prompt, or has no assistant text in that same turn
+  // is not eligible; only the first assistant text before the next user message
+  // counts, so an aborted first turn is never paired with a later reply.
   const titleSourceFor = (activeRuntime) => {
     const session = activeRuntime?.session;
     const name = session?.sessionManager?.getSessionName?.();
@@ -1925,8 +1929,11 @@ export function createSessionDaemon({
     // The reply is decided on the same stripped text that is returned: an
     // assistant message carrying only an attachment reference has no text a
     // titler could use, so it falls through to the next one, like the prompt.
+    // The scan stops at the next user message: that reply answers a different
+    // prompt.
     let reply = '';
     for (const message of messages.slice(promptIndex + 1)) {
+      if (message?.role === 'user') break;
       if (message?.role !== 'assistant') continue;
       reply = titleSourceText(message.content);
       if (reply.length > 0) break;
@@ -5727,30 +5734,23 @@ export function createSessionDaemon({
         return;
       }
       case 'sessions.titleSource': {
-        // A title probe is passive: it reads material only from a session a
-        // runtime already owns. Activating a non-resident session would build
-        // a model runtime, extension bindings and a resident lease, and would
-        // move `activeDirectory`/`dormantSession`, just to answer a queued
-        // title attempt. A session no runtime owns therefore answers like an
-        // ineligible one, and a failed activation never surfaces as a
-        // protocol error.
+        // A title probe is passive: it reads material only from a resident
+        // runtime this daemon already owns, exactly the one the idle-guard
+        // membership above keeps alive for this request. Activating a session
+        // would build a model runtime, extension bindings and a resident lease
+        // — and retarget `activeDirectory` and the active runtime — just to
+        // answer a queued title attempt. A session no runtime owns therefore
+        // answers like an ineligible one, and the probe creates nothing and
+        // moves nothing.
         const sessionId = message.payload?.sessionId;
         const resident = runtimeRegistry?.get({ cwd: message.payload?.directory || message.payload?.cwd, sessionId })
           || runtimeRegistry?.findBySessionId(sessionId)
           || (runtime?.session?.sessionId === sessionId ? runtime : undefined);
-        let activeRuntime;
-        if (resident) {
-          try {
-            activeRuntime = await activateSession(sessionId, message.payload?.directory || message.payload?.cwd);
-          } catch {
-            activeRuntime = undefined;
-          }
-        }
         writeFrame(socket, {
           protocolVersion: PROTOCOL_VERSION,
           kind: 'response',
           requestId: message.requestId,
-          result: activeRuntime ? titleSourceFor(activeRuntime) : { eligible: false },
+          result: resident ? titleSourceFor(resident) : { eligible: false },
         });
         return;
       }

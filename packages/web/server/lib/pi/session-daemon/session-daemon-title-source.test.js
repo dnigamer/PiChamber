@@ -223,12 +223,65 @@ describe('sessions.titleSource', () => {
     await expect(ask()).resolves.toEqual({ eligible: false });
   });
 
-  it('reports ineligible, not a protocol error, when the session cannot be activated', async () => {
+  it('reports ineligible, not a protocol error, for a session no runtime owns', async () => {
     const { client, root } = await start([]);
 
     const response = await client.request('sessions.titleSource', { sessionId: 'missing-session', directory: root });
 
     expect(response.result).toEqual({ eligible: false });
+  });
+
+  it('reads a resident session without activating it or moving the active folder and runtime', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'pichamber-pi-daemon-title-source-active-'));
+    const otherRoot = await mkdtemp(join(tmpdir(), 'pichamber-pi-daemon-title-source-active-other-'));
+    await mkdir(join(root, 'agent'), { recursive: true });
+    const endpoint = testDaemonEndpoint(root);
+    const resident = { cwd: root, session: new FakeSession('pi-session-main'), async dispose() {} };
+    resident.session.messages = [
+      { role: 'user', content: [{ type: 'text', text: 'Fix the login form' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'I trimmed the email.' }] },
+    ];
+    const other = { cwd: otherRoot, session: new FakeSession('pi-session-other'), async dispose() {} };
+    const runtimes = [resident, other];
+    const created = [];
+    const daemon = createSessionDaemon({
+      endpoint,
+      credential,
+      cwd: root,
+      agentDir: join(root, 'agent'),
+      createRuntime: async (options) => {
+        created.push(options);
+        return runtimes.shift();
+      },
+    });
+    await daemon.start();
+    daemons.push(daemon);
+    const client = connectClient(endpoint);
+    clients.push(client);
+    await client.authenticate();
+    await client.request('sessions.create', { cwd: root });
+    await client.request('sessions.create', { cwd: otherRoot });
+    const selected = async () => (await client.request('projects.list')).result.projects
+      .filter((project) => project.selected)
+      .map((project) => project.directory);
+    // The second chat's folder is the daemon's active one.
+    expect(await selected()).toEqual([otherRoot]);
+
+    const response = await client.request('sessions.titleSource', {
+      sessionId: 'pi-session-main', directory: root,
+    });
+
+    // A probe answers from the resident runtime the idle guard is protecting
+    // for the request's lifetime. It activates nothing, so it cannot retarget
+    // the daemon's active folder or active runtime on a background chat's
+    // behalf.
+    expect(response.result).toEqual({
+      eligible: true,
+      prompt: 'Fix the login form',
+      reply: 'I trimmed the email.',
+    });
+    expect(created).toHaveLength(2);
+    expect(await selected()).toEqual([otherRoot]);
   });
 
   it('reports ineligible for a persisted session no runtime owns, and creates no runtime to answer', async () => {
@@ -249,6 +302,44 @@ describe('sessions.titleSource', () => {
     // A title probe is passive: no model runtime, extension bindings, or
     // resident lease may be built just to answer one.
     expect(created).toEqual([]);
+  });
+
+  it('stops at the next user message, so a prompt is never paired with a later reply', async () => {
+    // The first turn was aborted before it produced any text: its assistant
+    // message carries none. The reply that follows the *second* prompt
+    // describes different work, so pairing it with the first prompt would
+    // persist a title for a turn that never happened.
+    const { client, session, root } = await start([
+      { role: 'user', content: [{ type: 'text', text: 'Start the release checks' }] },
+      { role: 'assistant', content: [] },
+      { role: 'user', content: [{ type: 'text', text: 'Actually, fix the login form' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'I trimmed the email.' }] },
+    ]);
+
+    const response = await client.request('sessions.titleSource', { sessionId: session.sessionId, directory: root });
+
+    // Ineligible: the chat keeps the title derived from its first prompt
+    // instead of a generated name built from the wrong reply.
+    expect(response.result).toEqual({ eligible: false });
+  });
+
+  it('treats a bare attachment placeholder as no text', async () => {
+    const { client, session, root } = await start([
+      { role: 'user', content: [{ type: 'text', text: 'Summarize the invoice [attachment]' }] },
+      { role: 'assistant', content: [{ type: 'text', text: '[attachment] [file] [image] [audio] [video]' }] },
+    ]);
+    const ask = async () => (await client.request('sessions.titleSource', { sessionId: session.sessionId, directory: root })).result;
+
+    // `redactAttachmentPaths` rewrites a path to a bare `[attachment]`, and a
+    // placeholder with no colon payload carries nothing a model could use.
+    await expect(ask()).resolves.toEqual({ eligible: false });
+
+    session.messages[1] = { role: 'assistant', content: [{ type: 'text', text: 'The invoice totals 42 EUR.' }] };
+    await expect(ask()).resolves.toEqual({
+      eligible: true,
+      prompt: 'Summarize the invoice',
+      reply: 'The invoice totals 42 EUR.',
+    });
   });
 
   it('skips an assistant message that is only an attachment reference', async () => {
@@ -315,5 +406,20 @@ describe('sessions.titleSource', () => {
     expect(cappedReply.split(' ').every((word) => word === 'answer')).toBe(true);
     expect(prompt.startsWith(cappedPrompt)).toBe(true);
     expect(reply.startsWith(cappedReply)).toBe(true);
+  });
+
+  it('marks the cut when a single token longer than the cap has no word boundary', async () => {
+    const { client, session, root } = await start([
+      { role: 'user', content: [{ type: 'text', text: `${'x'.repeat(2_500)} tail` }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] },
+    ]);
+
+    const response = await client.request('sessions.titleSource', { sessionId: session.sessionId, directory: root });
+
+    // A token with no space to cut at is still capped, and the cap is marked
+    // with an ellipsis instead of silently ending mid-token.
+    expect(response.result.eligible).toBe(true);
+    expect(response.result.prompt).toBe(`${'x'.repeat(1_999)}\u2026`);
+    expect(response.result.prompt.length).toBe(2_000);
   });
 });
