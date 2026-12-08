@@ -342,6 +342,13 @@ const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     keywords: ['small model', 'utility', 'summary', 'recap', 'cheap', 'override', 'picker'],
   },
   {
+    id: 'sessions.auto-titles',
+    page: 'sessions',
+    title: 'Generate chat titles',
+    description: 'Names each chat from its first prompt and reply using the small model.',
+    keywords: ['title', 'name', 'sidebar', 'session', 'auto', 'gpt', 'small model'],
+  },
+  {
     id: 'sessions.walkthrough-model',
     page: 'sessions',
     title: "Changes walkthrough model",

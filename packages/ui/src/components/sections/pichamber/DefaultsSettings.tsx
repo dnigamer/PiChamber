@@ -61,6 +61,8 @@ export const DefaultsSettings: React.FC = () => {
   const setSettingsDefaultThinkingByModel = useConfigStore((state) => state.setSettingsDefaultThinkingByModel);
   const showDeletionDialog = useUIStore((state) => state.showDeletionDialog);
   const setShowDeletionDialog = useUIStore((state) => state.setShowDeletionDialog);
+  const autoSessionTitles = useUIStore((state) => state.autoSessionTitles);
+  const setAutoSessionTitles = useUIStore((state) => state.setAutoSessionTitles);
 
   const [pichamber, setPichamber] = React.useState<PiSettingsSnapshot['pichamber'] | null>(null);
   const [loadState, setLoadState] = React.useState<'loading' | 'ready' | 'failed'>('loading');
@@ -245,6 +247,17 @@ export const DefaultsSettings: React.FC = () => {
             onChange={(model) => { void persist({ smallModel: model }); }}
           />
         </SettingsFieldRow>
+
+        <SettingsInset className="pt-0">
+          <SettingsCheckboxRow
+            settingsItem="sessions.auto-titles"
+            checked={autoSessionTitles}
+            onChange={setAutoSessionTitles}
+            label="Generate chat titles"
+            ariaLabel="Generate chat titles"
+            info="Names each chat from its first prompt and reply, which are sent to the small model once per chat."
+          />
+        </SettingsInset>
 
         <SettingsFieldRow
           settingsItem="sessions.walkthrough-model"

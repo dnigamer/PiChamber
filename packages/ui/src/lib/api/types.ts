@@ -612,6 +612,7 @@ export interface SettingsPayload {
   securityScopedBookmarks?: string[];
   pinnedDirectories?: string[];
   showDeletionDialog?: boolean;
+  autoSessionTitles?: boolean;
   nativeNotificationsEnabled?: boolean;
   notificationMode?: 'always' | 'hidden-only';
   desktopUpdateChannel?: 'stable' | 'rc';

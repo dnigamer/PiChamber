@@ -158,6 +158,8 @@ interface UIStore {
   eventStreamStatus: EventStreamStatus;
   eventStreamHint: string | null;
   showDeletionDialog: boolean;
+  /** Name each chat from its first prompt and reply using the small model. */
+  autoSessionTitles: boolean;
   autoDeleteEnabled: boolean;
   /** Global file-editor autosave. Default true for backward compatibility. */
   autoSaveEnabled: boolean;
@@ -324,6 +326,7 @@ interface UIStore {
   setSettingsRemoteInstancesSelectedId: (instanceId: string | null) => void;
   setEventStreamStatus: (status: EventStreamStatus, hint?: string | null) => void;
   setShowDeletionDialog: (value: boolean) => void;
+  setAutoSessionTitles: (value: boolean) => void;
   setAutoDeleteEnabled: (value: boolean) => void;
   setAutoSaveEnabled: (value: boolean) => void;
   setAutoDeleteAfterDays: (days: number) => void;
@@ -469,6 +472,7 @@ export const useUIStore = create<UIStore>()(
         eventStreamStatus: 'idle',
         eventStreamHint: null,
         showDeletionDialog: true,
+        autoSessionTitles: true,
         autoDeleteEnabled: false,
         autoSaveEnabled: true,
         autoDeleteAfterDays: 30,
@@ -1233,6 +1237,10 @@ export const useUIStore = create<UIStore>()(
 
         setShowDeletionDialog: (value) => {
           set({ showDeletionDialog: value });
+        },
+
+        setAutoSessionTitles: (value) => {
+          set({ autoSessionTitles: value });
         },
 
 
@@ -2023,6 +2031,7 @@ export const useUIStore = create<UIStore>()(
           isSessionCreateDialogOpen: state.isSessionCreateDialogOpen,
           // Note: isSettingsDialogOpen intentionally NOT persisted
           showDeletionDialog: state.showDeletionDialog,
+          autoSessionTitles: state.autoSessionTitles,
           autoDeleteEnabled: state.autoDeleteEnabled,
           autoSaveEnabled: state.autoSaveEnabled,
           autoDeleteAfterDays: state.autoDeleteAfterDays,

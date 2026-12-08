@@ -321,6 +321,7 @@ export const materializeAuthoritativeUiSettings = (
     sessionRetentionAction: defaults.sessionRetentionAction,
     followUpBehavior: DEFAULT_FOLLOW_UP_BEHAVIOR,
     showDeletionDialog: defaults.showDeletionDialog,
+    autoSessionTitles: defaults.autoSessionTitles,
     nativeNotificationsEnabled: defaults.nativeNotificationsEnabled,
     notificationMode: defaults.notificationMode,
     notifyOnCompletion: defaults.notifyOnCompletion,

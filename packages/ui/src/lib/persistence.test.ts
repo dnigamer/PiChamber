@@ -929,6 +929,20 @@ describe('updateDesktopSettings', () => {
     expect(saveCalls.some((changes) => changes.terminalLoginShells?.includes('zsh'))).toBe(true);
   });
 
+  test('applies persisted autoSessionTitles from server settings', async () => {
+    getWindow();
+    invalidateSettingsCache();
+    useUIStore.setState({ autoSessionTitles: true });
+    registerSettingsApi(async () => ({}), async () => ({
+      settings: { autoSessionTitles: false, draftStartersScheduleTaskAdded: true },
+      source: 'web',
+    }));
+
+    await syncDesktopSettings();
+
+    expect(useUIStore.getState().autoSessionTitles).toBe(false);
+  });
+
   test('applies persisted autoSaveEnabled from server settings', async () => {
     getWindow();
     invalidateSettingsCache();
@@ -957,6 +971,23 @@ describe('updateDesktopSettings', () => {
     await delay(500);
 
     expect(saveCalls.some((changes) => changes.autoSaveEnabled === false)).toBe(true);
+  });
+
+  test('autosaves autoSessionTitles changes to shared settings', async () => {
+    getWindow();
+    useUIStore.setState({ autoSessionTitles: true });
+    const saveCalls: Array<Partial<SettingsPayload>> = [];
+    registerSettingsSave(async (changes) => {
+      saveCalls.push(changes);
+      return changes as SettingsPayload;
+    });
+    const stopAutoSave = startAppearanceAutoSave();
+
+    useUIStore.getState().setAutoSessionTitles(false);
+    await delay(500);
+
+    expect(saveCalls.some((changes) => changes.autoSessionTitles === false)).toBe(true);
+    stopAutoSave();
   });
 
   test('autosaves notifyOnInputNeeded changes to shared settings', async () => {
@@ -1021,6 +1052,13 @@ describe('updateDesktopSettings', () => {
     expect(sanitizeWebSettings({ desktopUpdateChannel: 'beta' })?.desktopUpdateChannel).toBeUndefined();
     expect(sanitizeWebSettings({ serverUpdateChannel: 'rc' })?.serverUpdateChannel).toBe('rc');
     expect(sanitizeWebSettings({ serverUpdateChannel: 'nightly' })?.serverUpdateChannel).toBeUndefined();
+  });
+
+  test('keeps a stored autoSessionTitles boolean and drops a non-boolean', () => {
+    expect(sanitizeWebSettings({ autoSessionTitles: false })?.autoSessionTitles).toBe(false);
+    expect(sanitizeWebSettings({ autoSessionTitles: true })?.autoSessionTitles).toBe(true);
+    expect(sanitizeWebSettings({ autoSessionTitles: 'off' })?.autoSessionTitles).toBeUndefined();
+    expect(sanitizeWebSettings({})?.autoSessionTitles).toBeUndefined();
   });
 
   test('sanitizes the input-needed notification toggle as a boolean', () => {

@@ -103,6 +103,12 @@ export const applyDesktopUiPreferences = (settings: DesktopSettings): void => {
     store.setShowDeletionDialog(settings.showDeletionDialog);
   }
   if (
+    typeof settings.autoSessionTitles === 'boolean' &&
+    settings.autoSessionTitles !== store.autoSessionTitles
+  ) {
+    store.setAutoSessionTitles(settings.autoSessionTitles);
+  }
+  if (
     typeof settings.nativeNotificationsEnabled === 'boolean' &&
     settings.nativeNotificationsEnabled !== store.nativeNotificationsEnabled
   ) {

@@ -56,6 +56,7 @@ export type DesktopSettings = {
   securityScopedBookmarks?: string[];
   pinnedDirectories?: string[];
   showDeletionDialog?: boolean;
+  autoSessionTitles?: boolean;
   nativeNotificationsEnabled?: boolean;
   notificationMode?: 'always' | 'hidden-only';
   notifyOnCompletion?: boolean;

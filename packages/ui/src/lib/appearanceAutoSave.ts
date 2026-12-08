@@ -7,6 +7,7 @@ import type { TerminalShell } from '@/lib/api/types';
 
 type AppearanceSlice = {
   showDeletionDialog: boolean;
+  autoSessionTitles: boolean;
   nativeNotificationsEnabled: boolean;
   notificationMode: 'always' | 'hidden-only';
   notifyOnCompletion: boolean;
@@ -44,6 +45,7 @@ export const startAppearanceAutoSave = (): (() => void) => {
 
   let previous: AppearanceSlice = {
     showDeletionDialog: useUIStore.getState().showDeletionDialog,
+    autoSessionTitles: useUIStore.getState().autoSessionTitles,
     nativeNotificationsEnabled: useUIStore.getState().nativeNotificationsEnabled,
     notificationMode: useUIStore.getState().notificationMode,
     notifyOnCompletion: useUIStore.getState().notifyOnCompletion,
@@ -75,6 +77,7 @@ export const startAppearanceAutoSave = (): (() => void) => {
   const unsubscribe = useUIStore.subscribe((state) => {
     const current: AppearanceSlice = {
       showDeletionDialog: state.showDeletionDialog,
+      autoSessionTitles: state.autoSessionTitles,
       nativeNotificationsEnabled: state.nativeNotificationsEnabled,
       notificationMode: state.notificationMode,
       notifyOnCompletion: state.notifyOnCompletion,
@@ -106,6 +109,9 @@ export const startAppearanceAutoSave = (): (() => void) => {
     const diff: Partial<DesktopSettings> = {};
     if (current.showDeletionDialog !== previous.showDeletionDialog) {
       diff.showDeletionDialog = current.showDeletionDialog;
+    }
+    if (current.autoSessionTitles !== previous.autoSessionTitles) {
+      diff.autoSessionTitles = current.autoSessionTitles;
     }
     if (current.nativeNotificationsEnabled !== previous.nativeNotificationsEnabled) {
       diff.nativeNotificationsEnabled = current.nativeNotificationsEnabled;
