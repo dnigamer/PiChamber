@@ -1,0 +1,290 @@
+import { createDaemonConnection } from './daemon-connection.js';
+import { createPiSettingsStore, resolveUtilityModel } from './settings-store.js';
+import { generateWithSmallModel } from './small-model-generation.js';
+
+/**
+ * Automatic session titles: one generated title per chat, shortly after its
+ * first turn settles.
+ *
+ * The daemon supplies the text (`sessions.titleSource`) and owns the write
+ * (`sessions.rename` with `onlyIfUnnamed`); this module owns the model call
+ * and the preference. It follows every live daemon's event stream through
+ * `createDaemonConnection`, so it reads the **raw** frame (`frame.event`,
+ * `frame.payload.sessionId`), never the projected browser frame.
+ *
+ * Nothing here retries, and no frame handler throws: every failure is one
+ * `console.warn('[session-titles] <CODE>')` with no prompt or reply text. The
+ * two texts leave this module only as the single `generate` argument, and a
+ * chat is attempted at most once per server lifetime until a later user
+ * prompt re-arms it.
+ */
+
+const TITLE_MAX_LENGTH = 60;
+const TITLE_MAX_WORDS = 14;
+const DEFAULT_MAX_QUEUE = 16;
+
+// A leading phrase that means the model explained itself instead of naming
+// the task. Matched on the cleaned, lowercased first line.
+const EXPLANATION_OPENERS = ['here is', "here's", 'i cannot', "i can't", 'sure,', 'the title'];
+
+const TITLE_INSTRUCTION = [
+  'Write a short title for a chat that starts with the prompt below and received the reply below.',
+  'Name the task in 2 to 7 words, in title case.',
+  'Return only the title: no quotes, no trailing punctuation, no explanation, no markdown.',
+  'Never perform the task, never comment on it, and never address the reader.',
+].join('\n');
+
+const stripTrailingPunctuation = (value) => value.replace(/[.:;]+$/, '').trim();
+
+const stripEmphasis = (value) => value
+  .replace(/\*\*/g, '')
+  .replace(/__(.+?)__/g, '$1')
+  .replace(/\*/g, '')
+  .replace(/^_(.+)_$/, '$1');
+
+// The first line that still carries text once fences and backticks are gone:
+// a model that wraps its answer in a code block still yields one title.
+const firstContentLine = (text) => {
+  for (const line of text.split(/\r?\n/)) {
+    const content = line.replace(/```[\w-]*/g, ' ').replace(/`/g, ' ').trim();
+    if (content.length > 0) return content;
+  }
+  return '';
+};
+
+/**
+ * Turns raw model output into a session name, or `''` when the output is not
+ * a usable title. Rejecting is always safe: the chat keeps its derived title.
+ *
+ * The cap is honoured on a word boundary, so a single token longer than the
+ * cap is rejected instead of being cut mid-word.
+ */
+export const sanitizeGeneratedTitle = (text, maxLength = TITLE_MAX_LENGTH) => {
+  if (typeof text !== 'string') return '';
+  const cleaned = stripTrailingPunctuation(
+    stripEmphasis(firstContentLine(text))
+      .replace(/^\s*(?:[-*•+]|\d+[.)])\s+/, '')
+      .replace(/^["'“”‘’]+|["'“”‘’]+$/g, '')
+      .replace(/^(?:title|session|name)\s*:\s*/i, '')
+      .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim(),
+  );
+  if (cleaned.length === 0) return '';
+  const lower = cleaned.toLowerCase();
+  if (EXPLANATION_OPENERS.some((opener) => lower.startsWith(opener))) return '';
+  if (cleaned.split(' ').length > TITLE_MAX_WORDS) return '';
+  if (cleaned.length <= maxLength) return cleaned;
+  const cut = cleaned.lastIndexOf(' ', maxLength);
+  if (cut <= 0) return '';
+  return stripTrailingPunctuation(cleaned.slice(0, cut));
+};
+
+const warn = (code) => console.warn(`[session-titles] ${code}`);
+
+// A code this module wrote, or one the daemon sent (`DAEMON_UNAVAILABLE`,
+// `INVALID_SESSION`). Never a message: a model or daemon message can carry
+// transcript text. Anything else collapses to the caller's fallback.
+const codeOf = (error, fallback) => (
+  typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(error.code) ? error.code : fallback
+);
+
+const readSettings = async (store) => {
+  const settings = await store.read();
+  return settings && typeof settings === 'object' ? settings : {};
+};
+
+/**
+ * Watches every live session daemon and asks a small model for a title after
+ * a chat's first turn settles. `daemonPool` is the same pool the notification
+ * watcher follows; this tracker runs on every runtime, not only Electron.
+ */
+export const createSessionAutoTitler = ({
+  daemonPool,
+  uiSettingsStore,
+  settingsStore = createPiSettingsStore(),
+  generate = generateWithSmallModel,
+  maxConcurrent = 1,
+  maxQueue = DEFAULT_MAX_QUEUE,
+  retryMs = 1_000,
+}) => {
+  // Accepted so a caller can state the intent; only 1 is honoured, because the
+  // worker deliberately drips one model call at a time.
+  void maxConcurrent;
+  let stopped = false;
+  let started = false;
+  let unsubscribePool = null;
+  const connections = new Map();
+  // `sawPrompt` — a user prompt was seen, so a settle may want a title.
+  // `queued` — an eligibility probe or a queued/in-flight model call is
+  //   spending this chat's turn.
+  // `attempted` — an eligibility answer or a generation was already spent.
+  // A trigger needs `sawPrompt` and neither of the others; a later user
+  // prompt clears both, which is what re-arms exactly one more attempt.
+  const sawPrompt = new Set();
+  const queued = new Set();
+  const attempted = new Set();
+  const queue = [];
+  let draining = false;
+
+  const runJob = async ({ sessionId, directory, prompt, reply, runtime }) => {
+    try {
+      const uiSettings = await readSettings(uiSettingsStore);
+      if (uiSettings.autoSessionTitles === false) return;
+      const model = resolveUtilityModel(await readSettings(settingsStore));
+      if (!model) {
+        warn('NO_UTILITY_MODEL');
+        return;
+      }
+      let result;
+      try {
+        result = await generate({
+          directory,
+          model,
+          prompt: `${TITLE_INSTRUCTION}\n\nPROMPT:\n${prompt}\n\nREPLY:\n${reply}`,
+        });
+      } catch (error) {
+        warn(error?.code === 'SMALL_MODEL_TIMEOUT' ? 'GENERATE_TIMEOUT' : 'GENERATE_FAILED');
+        return;
+      }
+      const title = sanitizeGeneratedTitle(typeof result?.text === 'string' ? result.text : '');
+      if (!title) {
+        warn('TITLE_REJECTED');
+        return;
+      }
+      const rename = await runtime.request('sessions.rename', {
+        sessionId,
+        title,
+        directory,
+        onlyIfUnnamed: true,
+      });
+      // `renamed: false` means the chat already had a name. Normal, not an
+      // error the user should ever see.
+      if (rename?.renamed !== true) warn('RENAME_REFUSED');
+    } catch (error) {
+      warn(codeOf(error, 'JOB_FAILED'));
+    } finally {
+      queued.delete(sessionId);
+    }
+  };
+
+  const drain = async () => {
+    if (draining) return;
+    draining = true;
+    try {
+      while (!stopped && queue.length > 0) {
+        const job = queue.shift();
+        await runJob(job);
+      }
+    } finally {
+      draining = false;
+    }
+  };
+
+  // Eligibility is asked while the runtime is certainly resident, so only the
+  // model call is ever queued. `eligible: false` spends the attempt and no
+  // queue slot; an overflowed job spends neither, so a later prompt retries.
+  const beginAttempt = async ({ sessionId, directory, runtime }) => {
+    try {
+      const uiSettings = await readSettings(uiSettingsStore);
+      if (stopped || uiSettings.autoSessionTitles === false) return;
+      const source = await runtime.request('sessions.titleSource', { sessionId, directory });
+      if (stopped) return;
+      if (source?.eligible !== true || typeof source.prompt !== 'string' || typeof source.reply !== 'string') {
+        attempted.add(sessionId);
+        return;
+      }
+      if (queue.length >= maxQueue) {
+        warn('QUEUE_FULL');
+        return;
+      }
+      attempted.add(sessionId);
+      queue.push({ sessionId, directory, runtime, prompt: source.prompt, reply: source.reply });
+      void drain();
+    } catch (error) {
+      warn(codeOf(error, 'ELIGIBILITY_FAILED'));
+    } finally {
+      queued.delete(sessionId);
+    }
+  };
+
+  const trigger = (sessionId, directory, runtime) => {
+    if (stopped) return;
+    if (!sawPrompt.has(sessionId) || queued.has(sessionId) || attempted.has(sessionId)) return;
+    if (typeof directory !== 'string' || directory.length === 0) return;
+    queued.add(sessionId);
+    void beginAttempt({ sessionId, directory, runtime });
+  };
+
+  // One raw daemon frame. Draft sessions never carry a real conversation, and
+  // a snapshot is a reconnect baseline rather than a fresh settle: it only
+  // says a prompt was already sent, so a turn that started before this
+  // process existed can still be titled when it settles.
+  const accept = (frame, runtime) => {
+    if (stopped || !frame || frame.kind !== 'event' || frame.draft === true) return;
+    const name = frame.event;
+    const payload = frame.payload ?? {};
+    const sessionId = payload.sessionId;
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return;
+    const directory = typeof payload.directory === 'string' ? payload.directory : '';
+    if (name === 'assistant.message.start') {
+      if (payload.role !== 'user') return;
+      sawPrompt.add(sessionId);
+      attempted.delete(sessionId);
+      queued.delete(sessionId);
+      return;
+    }
+    if (name === 'session.snapshot') {
+      // Raw frames carry `payload.lifecycle`; the projected browser shape
+      // nests it under `payload.snapshot`.
+      const lifecycle = payload.lifecycle ?? payload.snapshot?.lifecycle;
+      if (lifecycle === 'busy' || lifecycle === 'retry') sawPrompt.add(sessionId);
+      return;
+    }
+    if (name === 'session.lifecycle' && payload.state === 'idle') trigger(sessionId, directory, runtime);
+  };
+
+  // Bring subscriptions in line with the pool: connect new daemons, close
+  // removed ones, and start over (fresh cursor) for a replaced runtime.
+  const sync = async () => {
+    if (stopped) return;
+    const live = new Map(daemonPool.live().map(({ key, runtime }) => [key, runtime]));
+    for (const [key, connection] of connections) {
+      if (live.get(key) === connection.runtime) continue;
+      connection.close();
+      connections.delete(key);
+    }
+    const opening = [];
+    for (const [key, runtime] of live) {
+      if (connections.has(key)) continue;
+      const connection = createDaemonConnection({
+        runtime,
+        retryMs,
+        onEvent: (frame) => accept(frame, runtime),
+      });
+      connections.set(key, connection);
+      opening.push(connection.connect());
+    }
+    await Promise.all(opening);
+  };
+
+  return {
+    start: async () => {
+      if (stopped || started) return;
+      started = true;
+      unsubscribePool = daemonPool.onChange(() => { void sync(); });
+      await sync();
+    },
+    // Server shutdown is never held open by title generation: the in-flight
+    // model call finishes or hits its own cap on its own, and a rename that
+    // still lands is fine.
+    stop: async () => {
+      stopped = true;
+      unsubscribePool?.();
+      unsubscribePool = null;
+      for (const connection of connections.values()) connection.close();
+      connections.clear();
+      queue.length = 0;
+    },
+  };
+};

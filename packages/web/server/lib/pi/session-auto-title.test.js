@@ -1,0 +1,391 @@
+import { describe, expect, it, vi } from 'vitest';
+
+import { createSessionAutoTitler, sanitizeGeneratedTitle } from './session-auto-title.js';
+import { createPiDaemonPool } from './session-daemon/daemon-pool.js';
+
+// Exactly what `subscribeSessionDaemon` delivers to a server-side consumer:
+// the event name is `event` and the identifiers live inside `payload`.
+const raw = (name, sequence, payload, sessionId = 's1', directory = '/repo') => ({
+  protocolVersion: 1,
+  kind: 'event',
+  event: name,
+  sequence,
+  streamEpoch: 'e1',
+  payload: { sessionId, directory, ...payload },
+});
+
+const userPrompt = (sequence, sessionId = 's1', directory = '/repo') => (
+  raw('assistant.message.start', sequence, { role: 'user' }, sessionId, directory)
+);
+const settle = (sequence, sessionId = 's1', directory = '/repo') => (
+  raw('session.lifecycle', sequence, { state: 'idle' }, sessionId, directory)
+);
+
+const flush = async () => {
+  for (let index = 0; index < 8; index += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+};
+
+const defaultRespond = (command) => {
+  if (command === 'sessions.titleSource') return { eligible: true, prompt: 'p', reply: 'r' };
+  if (command === 'sessions.rename') return { renamed: true };
+  return {};
+};
+
+const createHarness = ({
+  respond = defaultRespond,
+  uiSettings = {},
+  piSettings = { smallModel: { providerId: 'provider', modelId: 'small' } },
+  generate,
+  maxQueue,
+} = {}) => {
+  const requests = [];
+  const generated = [];
+  let onEvent = null;
+  const runtime = {
+    request: async (command, payload) => {
+      requests.push({ command, payload });
+      return respond(command, payload);
+    },
+    subscribe: async (options) => {
+      onEvent = options.onEvent;
+      return () => {};
+    },
+  };
+  const daemonPool = createPiDaemonPool({ getMainRuntime: () => runtime });
+  const titler = createSessionAutoTitler({
+    daemonPool,
+    uiSettingsStore: { read: async () => uiSettings },
+    settingsStore: { read: async () => piSettings },
+    generate: generate ?? (async (args) => {
+      generated.push(args);
+      return { text: 'Login crash fix' };
+    }),
+    ...(maxQueue === undefined ? {} : { maxQueue }),
+  });
+  return {
+    titler,
+    requests,
+    generated,
+    emit: (frame) => onEvent?.(frame),
+    calls: (command) => requests.filter((entry) => entry.command === command),
+  };
+};
+
+const captureWarns = () => vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+describe('sanitizeGeneratedTitle', () => {
+  it('strips quotes, code fences, markdown emphasis and a trailing period', () => {
+    expect(sanitizeGeneratedTitle('"**Login crash fix.**"')).toBe('Login crash fix');
+    expect(sanitizeGeneratedTitle('```\n**Login crash fix**\n```')).toBe('Login crash fix');
+    expect(sanitizeGeneratedTitle('- Login crash fix.')).toBe('Login crash fix');
+    expect(sanitizeGeneratedTitle('Title: Login crash fix;')).toBe('Login crash fix');
+    expect(sanitizeGeneratedTitle('"Title: **Login crash fix**"')).toBe('Login crash fix');
+    expect(sanitizeGeneratedTitle('  Login   crash   fix:  ')).toBe('Login crash fix');
+  });
+
+  it('rejects an explanation or a refusal', () => {
+    expect(sanitizeGeneratedTitle('Here is a title: Login crash fix')).toBe('');
+    expect(sanitizeGeneratedTitle("Here's a short title: Login crash fix")).toBe('');
+    expect(sanitizeGeneratedTitle('I cannot help with that request')).toBe('');
+    expect(sanitizeGeneratedTitle("Sure, the title is Login crash fix")).toBe('');
+    expect(sanitizeGeneratedTitle('The title of this chat is Login crash fix')).toBe('');
+    // Only the first non-empty line is considered, so a preamble is rejected
+    // rather than skipped.
+    expect(sanitizeGeneratedTitle('Here is the plan.\nLogin crash fix')).toBe('');
+    expect(sanitizeGeneratedTitle(
+      'The user is asking about a login crash that happens after a password reset and the reply proposes a fix in the billing retry queue which needs care',
+    )).toBe('');
+    expect(sanitizeGeneratedTitle('')).toBe('');
+    expect(sanitizeGeneratedTitle('   ')).toBe('');
+  });
+
+  it('caps the title at 60 characters on a word boundary', () => {
+    const title = sanitizeGeneratedTitle(
+      'Refactor the billing retry queue to use exponential backoff and jitter',
+    );
+
+    expect(title).toBe('Refactor the billing retry queue to use exponential backoff');
+    expect(title.length).toBeLessThanOrEqual(60);
+    expect(title).not.toMatch(/\s$/);
+    // A single token with no word boundary to cut at cannot be capped.
+    expect(sanitizeGeneratedTitle('x'.repeat(80))).toBe('');
+  });
+});
+
+describe('createSessionAutoTitler', () => {
+  it('titles a session once its first turn settles', async () => {
+    const harness = createHarness();
+    await harness.titler.start();
+
+    harness.emit(userPrompt(1));
+    harness.emit(settle(2));
+    await flush();
+
+    expect(harness.calls('sessions.titleSource').map((entry) => entry.payload)).toEqual([
+      { sessionId: 's1', directory: '/repo' },
+    ]);
+    expect(harness.generated).toHaveLength(1);
+    expect(harness.generated[0].directory).toBe('/repo');
+    expect(harness.generated[0].model).toEqual({ providerId: 'provider', modelId: 'small' });
+    expect(harness.generated[0].prompt).toContain('PROMPT:\np\n\nREPLY:\nr');
+    expect(harness.calls('sessions.rename').map((entry) => entry.payload)).toEqual([
+      { sessionId: 's1', title: 'Login crash fix', directory: '/repo', onlyIfUnnamed: true },
+    ]);
+
+    await harness.titler.stop();
+  });
+
+  it('ignores draft frames', async () => {
+    const harness = createHarness();
+    await harness.titler.start();
+
+    harness.emit({ ...userPrompt(1), draft: true });
+    harness.emit({ ...settle(2), draft: true });
+    await flush();
+
+    expect(harness.requests).toEqual([]);
+    expect(harness.generated).toEqual([]);
+
+    await harness.titler.stop();
+  });
+
+  it('reads a busy snapshot as a prompt already seen, and never triggers on a snapshot', async () => {
+    const harness = createHarness();
+    await harness.titler.start();
+
+    // A reconnect baseline: in flight means a prompt was sent before this
+    // process subscribed, but the snapshot itself is not a fresh settle.
+    harness.emit(raw('session.snapshot', 1, { lifecycle: 'busy' }));
+    await flush();
+    expect(harness.requests).toEqual([]);
+
+    harness.emit(settle(2));
+    await flush();
+    expect(harness.calls('sessions.titleSource')).toHaveLength(1);
+    expect(harness.generated).toHaveLength(1);
+
+    // An idle snapshot is a settled baseline, not a prompt.
+    harness.emit(raw('session.snapshot', 3, { lifecycle: 'idle' }, 's2'));
+    harness.emit(settle(4, 's2'));
+    await flush();
+    expect(harness.calls('sessions.titleSource')).toHaveLength(1);
+
+    await harness.titler.stop();
+  });
+
+  it('makes no second attempt for the same session, and re-arms on a later user prompt', async () => {
+    const harness = createHarness();
+    await harness.titler.start();
+
+    harness.emit(userPrompt(1));
+    harness.emit(settle(2));
+    await flush();
+    harness.emit(settle(3));
+    harness.emit(settle(4));
+    await flush();
+
+    expect(harness.calls('sessions.titleSource')).toHaveLength(1);
+    expect(harness.generated).toHaveLength(1);
+
+    harness.emit(userPrompt(5));
+    harness.emit(settle(6));
+    await flush();
+
+    expect(harness.calls('sessions.titleSource')).toHaveLength(2);
+    expect(harness.generated).toHaveLength(2);
+    expect(harness.calls('sessions.rename')).toHaveLength(2);
+
+    await harness.titler.stop();
+  });
+
+  it('skips everything when the preference is off', async () => {
+    const harness = createHarness({ uiSettings: { autoSessionTitles: false } });
+    await harness.titler.start();
+
+    harness.emit(userPrompt(1));
+    harness.emit(settle(2));
+    await flush();
+
+    expect(harness.requests).toEqual([]);
+    expect(harness.generated).toEqual([]);
+
+    await harness.titler.stop();
+  });
+
+  it('skips generation when no utility model is configured', async () => {
+    const warn = captureWarns();
+    const harness = createHarness({ piSettings: { version: 1 } });
+    try {
+      await harness.titler.start();
+      harness.emit(userPrompt(1));
+      harness.emit(settle(2));
+      await flush();
+
+      expect(harness.calls('sessions.titleSource')).toHaveLength(1);
+      expect(harness.generated).toEqual([]);
+      expect(harness.calls('sessions.rename')).toEqual([]);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/^\[session-titles\] \S+$/));
+
+      await harness.titler.stop();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('drops the title when the rename is refused', async () => {
+    const warn = captureWarns();
+    const harness = createHarness({
+      respond: (command) => (command === 'sessions.rename' ? { renamed: false } : defaultRespond(command)),
+    });
+    try {
+      await harness.titler.start();
+      harness.emit(userPrompt(1));
+      harness.emit(settle(2));
+      await flush();
+
+      expect(harness.calls('sessions.rename')).toHaveLength(1);
+      expect(warn).toHaveBeenCalledTimes(1);
+
+      // A refusal is a normal outcome: no retry and no second attempt.
+      harness.emit(settle(3));
+      await flush();
+      expect(harness.calls('sessions.rename')).toHaveLength(1);
+      expect(warn).toHaveBeenCalledTimes(1);
+
+      await harness.titler.stop();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('survives a generator throw and a generator timeout without renaming', async () => {
+    const warn = captureWarns();
+    const harness = createHarness({
+      generate: async ({ prompt }) => {
+        if (prompt.includes('timeout')) {
+          const error = new Error('Small-model generation timed out');
+          error.code = 'SMALL_MODEL_TIMEOUT';
+          throw error;
+        }
+        throw new Error('provider exploded');
+      },
+    });
+    try {
+      await harness.titler.start();
+      harness.emit(userPrompt(1, 's1'));
+      harness.emit(settle(2, 's1'));
+      harness.emit(userPrompt(3, 's2'));
+      harness.emit(settle(4, 's2'));
+      await flush();
+
+      expect(harness.calls('sessions.rename')).toEqual([]);
+      expect(warn).toHaveBeenCalledTimes(2);
+
+      await harness.titler.stop();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('never logs the prompt or the reply', async () => {
+    const warn = captureWarns();
+    const harness = createHarness({
+      respond: (command) => {
+        if (command === 'sessions.titleSource') {
+          return { eligible: true, prompt: 'PROMPT-SECRET-4f2a', reply: 'REPLY-SECRET-9c1b' };
+        }
+        return { renamed: false };
+      },
+    });
+    try {
+      await harness.titler.start();
+      harness.emit(userPrompt(1));
+      harness.emit(settle(2));
+      await flush();
+
+      expect(warn).toHaveBeenCalledTimes(1);
+      const logged = warn.mock.calls.flat().map((entry) => String(entry)).join('\n');
+      expect(logged).not.toContain('PROMPT-SECRET');
+      expect(logged).not.toContain('REPLY-SECRET');
+
+      await harness.titler.stop();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('bounds the queue and leaves an overflowed session unattempted', async () => {
+    const warn = captureWarns();
+    const pending = [];
+    const harness = createHarness({
+      generate: () => new Promise((resolve) => { pending.push(resolve); }),
+      maxQueue: 1,
+    });
+    try {
+      await harness.titler.start();
+
+      // s1 occupies the single worker.
+      harness.emit(userPrompt(1, 's1'));
+      harness.emit(settle(2, 's1'));
+      await flush();
+      expect(pending).toHaveLength(1);
+
+      // s2 is queued behind it.
+      harness.emit(userPrompt(3, 's2'));
+      harness.emit(settle(4, 's2'));
+      await flush();
+      expect(harness.calls('sessions.titleSource')).toHaveLength(2);
+      expect(pending).toHaveLength(1);
+
+      // s3 overflows: its model call is dropped.
+      harness.emit(userPrompt(5, 's3'));
+      harness.emit(settle(6, 's3'));
+      await flush();
+      expect(harness.calls('sessions.titleSource')).toHaveLength(3);
+      expect(pending).toHaveLength(1);
+      expect(warn).toHaveBeenCalledTimes(1);
+
+      pending[0]({ text: 'Login crash fix' });
+      await flush();
+      expect(pending).toHaveLength(2);
+      expect(harness.calls('sessions.rename')).toHaveLength(1);
+
+      pending[1]({ text: 'Login crash fix' });
+      await flush();
+      expect(harness.calls('sessions.rename')).toHaveLength(2);
+
+      // The dropped session was never attempted, so it can still be titled.
+      harness.emit(settle(7, 's3'));
+      await flush();
+      expect(harness.calls('sessions.titleSource')).toHaveLength(4);
+      expect(pending).toHaveLength(3);
+      pending[2]({ text: 'Login crash fix' });
+      await flush();
+      expect(harness.calls('sessions.rename')).toHaveLength(3);
+
+      await harness.titler.stop();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('stop() resolves while a generation is still in flight', async () => {
+    const pending = [];
+    const harness = createHarness({
+      generate: () => new Promise((resolve) => { pending.push(resolve); }),
+    });
+    await harness.titler.start();
+    harness.emit(userPrompt(1));
+    harness.emit(settle(2));
+    await flush();
+    expect(pending).toHaveLength(1);
+
+    await harness.titler.stop();
+
+    // The abandoned job still finishes on its own and tries its rename.
+    pending[0]({ text: 'Login crash fix' });
+    await flush();
+    expect(harness.calls('sessions.rename')).toHaveLength(1);
+  });
+});
