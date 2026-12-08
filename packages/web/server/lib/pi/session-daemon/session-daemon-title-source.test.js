@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdir, mkdtemp } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -157,18 +157,43 @@ describe('sessions.titleSource', () => {
     for (const daemon of daemons.splice(0)) await daemon.stop().catch(() => {});
   });
 
-  const start = async (messages) => {
+  const start = async (messages, {
+    register = true,
+    created = [],
+    sessionId = 'pi-session-1',
+    persistedSessionId,
+  } = {}) => {
     const root = await mkdtemp(join(tmpdir(), 'pichamber-pi-daemon-title-source-'));
     await mkdir(join(root, 'agent'), { recursive: true });
     const endpoint = testDaemonEndpoint(root);
-    const session = new FakeSession();
+    const session = new FakeSession(sessionId);
     session.messages = messages;
+    // A persisted session the store lists but no runtime owns: activating it
+    // would build a runtime from its session file.
+    let sessionFile;
+    if (persistedSessionId) {
+      sessionFile = join(root, `${persistedSessionId}.jsonl`);
+      await writeFile(sessionFile, `${JSON.stringify({ type: 'session', id: persistedSessionId, cwd: root })}\n`);
+    }
     const daemon = createSessionDaemon({
       endpoint,
       credential,
       cwd: root,
       agentDir: join(root, 'agent'),
-      createRuntime: async () => ({ session, async dispose() {} }),
+      createRuntime: async (options) => {
+        created.push(options);
+        return { cwd: root, session, async dispose() {} };
+      },
+      ...(sessionFile ? {
+        listSessions: async () => ([{
+          path: sessionFile,
+          id: persistedSessionId,
+          cwd: root,
+          created: new Date('2026-01-01T00:00:00.000Z'),
+          modified: new Date('2026-01-01T00:00:01.000Z'),
+          messageCount: messages.length,
+        }]),
+      } : {}),
     });
     await daemon.start();
     daemons.push(daemon);
@@ -177,8 +202,8 @@ describe('sessions.titleSource', () => {
     await client.authenticate();
     // Registers the injected runtime, so the command activates it instead of
     // reading a session file.
-    await client.request('sessions.create', { cwd: root });
-    return { client, session, root };
+    if (register) await client.request('sessions.create', { cwd: root });
+    return { client, session, root, created };
   };
 
   it('reports ineligible for a named session, for a session with no user message, and for a session with no assistant text', async () => {
@@ -202,6 +227,54 @@ describe('sessions.titleSource', () => {
     const { client, root } = await start([]);
 
     const response = await client.request('sessions.titleSource', { sessionId: 'missing-session', directory: root });
+
+    expect(response.result).toEqual({ eligible: false });
+  });
+
+  it('reports ineligible for a persisted session no runtime owns, and creates no runtime to answer', async () => {
+    const created = [];
+    const { client, session, root } = await start([
+      { role: 'user', content: [{ type: 'text', text: 'Do it' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] },
+    ], {
+      register: false,
+      created,
+      sessionId: 'pi-session-persisted',
+      persistedSessionId: 'pi-session-persisted',
+    });
+
+    const response = await client.request('sessions.titleSource', { sessionId: session.sessionId, directory: root });
+
+    expect(response.result).toEqual({ eligible: false });
+    // A title probe is passive: no model runtime, extension bindings, or
+    // resident lease may be built just to answer one.
+    expect(created).toEqual([]);
+  });
+
+  it('skips an assistant message that is only an attachment reference', async () => {
+    const { client, session, root } = await start([
+      { role: 'user', content: [{ type: 'text', text: 'Summarize the invoice' }] },
+      { role: 'assistant', content: [{ type: 'text', text: '[attachment:/home/x/invoice.png]' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'The invoice totals 42 EUR.' }] },
+    ]);
+
+    const response = await client.request('sessions.titleSource', { sessionId: session.sessionId, directory: root });
+
+    expect(response.result).toEqual({
+      eligible: true,
+      prompt: 'Summarize the invoice',
+      reply: 'The invoice totals 42 EUR.',
+    });
+  });
+
+  it('reports ineligible when no assistant message has text once attachment references are stripped', async () => {
+    const { client, session, root } = await start([
+      { role: 'user', content: [{ type: 'text', text: 'Summarize the invoice' }] },
+      { role: 'assistant', content: [{ type: 'text', text: '[image:/home/x/invoice.png]' }] },
+      { role: 'assistant', content: [{ type: 'attachment', path: '/home/x/invoice.png' }] },
+    ]);
+
+    const response = await client.request('sessions.titleSource', { sessionId: session.sessionId, directory: root });
 
     expect(response.result).toEqual({ eligible: false });
   });

@@ -1899,7 +1899,7 @@ export function createSessionDaemon({
 
   // Title material for the server's auto-title queue. A session that already
   // has a name, has no user prompt, or has no assistant text after it is not
-  // eligible; only the first assistant reply counts.
+  // eligible; only the first assistant reply with text counts.
   const titleSourceFor = (activeRuntime) => {
     const session = activeRuntime?.session;
     const name = session?.sessionManager?.getSessionName?.();
@@ -1909,11 +1909,17 @@ export function createSessionDaemon({
     if (promptIndex === -1) return { eligible: false };
     const prompt = titleSourceText(messages[promptIndex].content);
     if (prompt.length === 0) return { eligible: false };
-    const replyMessage = messages.slice(promptIndex + 1).find((message) => (
-      message?.role === 'assistant' && textFromContent(message.content).trim().length > 0
-    ));
-    if (!replyMessage) return { eligible: false };
-    return { eligible: true, prompt, reply: titleSourceText(replyMessage.content) };
+    // The reply is decided on the same stripped text that is returned: an
+    // assistant message carrying only an attachment reference has no text a
+    // titler could use, so it falls through to the next one, like the prompt.
+    let reply = '';
+    for (const message of messages.slice(promptIndex + 1)) {
+      if (message?.role !== 'assistant') continue;
+      reply = titleSourceText(message.content);
+      if (reply.length > 0) break;
+    }
+    if (reply.length === 0) return { eligible: false };
+    return { eligible: true, prompt, reply };
   };
 
   // Deletion passes `allowRemovedDirectory`: a session whose folder has since
@@ -5708,15 +5714,24 @@ export function createSessionDaemon({
         return;
       }
       case 'sessions.titleSource': {
-        // A session that cannot be activated (no resident runtime, no session
-        // file) answers `eligible: false` like an ineligible one: the caller
-        // treats both the same, and a queued title attempt must never surface
-        // as a protocol error.
+        // A title probe is passive: it reads material only from a session a
+        // runtime already owns. Activating a non-resident session would build
+        // a model runtime, extension bindings and a resident lease, and would
+        // move `activeDirectory`/`dormantSession`, just to answer a queued
+        // title attempt. A session no runtime owns therefore answers like an
+        // ineligible one, and a failed activation never surfaces as a
+        // protocol error.
+        const sessionId = message.payload?.sessionId;
+        const resident = runtimeRegistry?.get({ cwd: message.payload?.directory || message.payload?.cwd, sessionId })
+          || runtimeRegistry?.findBySessionId(sessionId)
+          || (runtime?.session?.sessionId === sessionId ? runtime : undefined);
         let activeRuntime;
-        try {
-          activeRuntime = await activateSession(message.payload?.sessionId, message.payload?.directory || message.payload?.cwd);
-        } catch {
-          activeRuntime = undefined;
+        if (resident) {
+          try {
+            activeRuntime = await activateSession(sessionId, message.payload?.directory || message.payload?.cwd);
+          } catch {
+            activeRuntime = undefined;
+          }
         }
         writeFrame(socket, {
           protocolVersion: PROTOCOL_VERSION,
