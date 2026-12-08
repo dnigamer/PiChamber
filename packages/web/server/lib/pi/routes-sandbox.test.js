@@ -745,6 +745,38 @@ describe('Pi routes for sandboxed projects', () => {
     expect(ctx.launched).toHaveLength(2);
   });
 
+  it('answers a title-source probe from the running sandbox daemon without counting as project use', async () => {
+    const ctx = await setup({
+      idleStopMs: 10_000,
+      sandboxAnswers: {
+        'runtime.health': () => ({ state: 'ready', residentSessions: 0 }),
+        'sessions.titleSource': { eligible: false },
+      },
+    });
+    await ctx.sandboxOn();
+    await ctx.call(`/api/pi/sessions/s-1?directory=${ctx.projectA}`);
+    const sandbox = ctx.pool.live().find((daemon) => daemon.key.startsWith('sandbox:'));
+    expect(sandbox).toBeDefined();
+
+    // Idle, but not yet due to stop: the open was its last real use.
+    await ctx.tick(10_000);
+    await ctx.tick(9_000);
+    expect(ctx.launched[0].stopped).toBe(false);
+
+    // The title titler follows the pool, so it only ever reaches a running
+    // daemon; the probe is passive and does not postpone the idle stop.
+    expect(await sandbox.runtime.request('sessions.titleSource', { sessionId: 's-1', directory: ctx.projectA }))
+      .toEqual({ eligible: false });
+    expect(ctx.launched).toHaveLength(1);
+    expect(ctx.launched[0].commands()).toContain('sessions.titleSource');
+
+    await ctx.tick(1_000);
+    expect(ctx.launched[0].stopped).toBe(true);
+    // With the daemon stopped the probe has no runtime to be asked through,
+    // because the pool leaves a project daemon out while it is not running.
+    expect(ctx.pool.live().map((daemon) => daemon.key)).toEqual(['main']);
+  });
+
   it('joins a started sandbox daemon to the merged event stream and leaves it when the daemon stops idle', async () => {
     let resident = 1;
     const ctx = await setup({

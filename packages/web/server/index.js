@@ -30,6 +30,8 @@ import { createMarketplaceService } from './lib/marketplace/service.js';
 import { createDockerInitialLocalSettings, createPiUiSettingsStore } from './lib/pi/ui-settings-store.js';
 import { detectLinuxDistribution } from './lib/server/linux-distribution.js';
 import { createPiNotificationWatcher } from './lib/notifications/pi-notification-watcher.js';
+import { createSessionAutoTitler } from './lib/pi/session-auto-title.js';
+import { createPiSettingsStore } from './lib/pi/settings-store.js';
 import { registerWorkspaceIntegrations } from './lib/workspace/host.js';
 import { createPiSessionDaemonSupervisor } from './lib/pi/session-daemon/supervisor.js';
 import { createOpenUrlIntake } from './lib/open-url/intake.js';
@@ -200,6 +202,7 @@ export async function startWebUiServer(options = {}) {
   // the getter and report unavailable until it exists.
   let piSessionDaemonRuntime = null;
   let notificationWatcher = null;
+  let sessionAutoTitler = null;
   const uiSettingsStore = createPiUiSettingsStore({
     initialLocalSettings: process.env.PICHAMBER_DEPLOYMENT_KIND === 'docker'
       ? createDockerInitialLocalSettings()
@@ -312,6 +315,14 @@ export async function startWebUiServer(options = {}) {
   });
   // The main daemon is today's supervisor; project daemons register here.
   const piDaemonPool = createPiDaemonPool({ getMainRuntime: () => piSessionDaemonRuntime });
+  // One generated title per chat after its first turn settles
+  // (lib/pi/session-auto-title.js). It follows the pool, so it runs on every
+  // runtime, not only where Electron delivers native notifications.
+  sessionAutoTitler = createSessionAutoTitler({
+    daemonPool: piDaemonPool,
+    uiSettingsStore,
+    settingsStore: createPiSettingsStore(),
+  });
   // Sandboxed projects get their own daemon, started through nono on first
   // use. With no sandboxed project this registers nothing and probes nothing.
   let piRuntimeRoutes = null;
@@ -464,7 +475,10 @@ export async function startWebUiServer(options = {}) {
       console.warn(`[PiSessionDaemon] unavailable: ${error?.code ?? 'DAEMON_UNAVAILABLE'}`);
     })
     .finally(() => {
-      if (!stopped) return notificationWatcher?.start();
+      if (stopped) return undefined;
+      // Titles are needed on web and mobile too, so the titler is not part of
+      // the Electron-only notification branch above.
+      return Promise.all([notificationWatcher?.start(), sessionAutoTitler?.start()]);
     });
   const controller = {
     expressApp: app,
@@ -485,6 +499,7 @@ export async function startWebUiServer(options = {}) {
       piRuntimeRoutes.closeEventStreams();
       await Promise.allSettled([
         notificationWatcher?.stop(),
+        sessionAutoTitler?.stop(),
         openUrlIntake.stop(),
         piSandboxManager.stop(),
         workspaceRuntime.shutdown(),

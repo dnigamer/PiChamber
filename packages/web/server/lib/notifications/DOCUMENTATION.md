@@ -7,11 +7,17 @@ model OpenCode questions, permissions, subagents, or tool completion, and it
 sends nothing off the machine: there is no push delivery, no registered
 routes, and no hosted relay.
 
-`pi-notification-watcher.js` maintains one server-owned subscription per live
-Pi session daemon in the daemon pool (`../pi/session-daemon/daemon-pool.js`).
-It subscribes to daemons registered later, closes the subscription of a
-daemon that is removed, and starts over with a fresh cursor when a key's
-runtime is replaced. One tracker sees every daemon's events; session ids are
+The subscription loop is no longer this module's alone: `../pi/daemon-connection.js`
+owns it — one server-owned subscription per live Pi session daemon in the
+daemon pool (`../pi/session-daemon/daemon-pool.js`), subscribing to daemons
+registered later, closing the subscription of a daemon that is removed, and
+starting over with a fresh cursor when a key's runtime is replaced. It hands
+each tracker the **raw** daemon frame. Two server-side trackers share it:
+`pi-notification-watcher.js`, which owns the notification semantics below,
+and `../pi/session-auto-title.js`, the session-title tracker (see
+`../pi/session-daemon/DOCUMENTATION.md`); the watcher is created only where
+Electron supplies a delivery callback, while the title tracker runs on every
+runtime. Each tracker sees every daemon's events; session ids are
 unique across daemons because a session is leased to one daemon at a time. A live `busy` or `retry` lifecycle, or an assistant start,
 opens a turn. The first terminal `idle` emits a completion notification and
 the first `session.error` or terminal `error` emits an error notification.

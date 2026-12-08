@@ -8,9 +8,10 @@ import { generateWithSmallModel } from './small-model-generation.js';
  *
  * The daemon supplies the text (`sessions.titleSource`) and owns the write
  * (`sessions.rename` with `onlyIfUnnamed`); this module owns the model call
- * and the preference. It follows every live daemon's event stream through
- * `createDaemonConnection`, so it reads the **raw** frame (`frame.event`,
- * `frame.payload.sessionId`), never the projected browser frame.
+ * and enforces the `autoSessionTitles` preference. It follows every live
+ * daemon's event stream through `createDaemonConnection`, so it reads the
+ * **raw** frame (`frame.event`, `frame.payload.sessionId`), never the
+ * projected browser frame.
  *
  * Nothing here retries, and no frame handler throws: every failure is one
  * `console.warn('[session-titles] <CODE>')` with no prompt or reply text. The

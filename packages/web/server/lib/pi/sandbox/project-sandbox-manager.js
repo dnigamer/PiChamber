@@ -25,8 +25,9 @@ const MAIN_DAEMON_READS = new Set(['sessions.list', 'archive.publish']);
 // into a read-only detail and starts no Pi runtime, extension, or tool.
 const READ_ONLY_FALLBACK = new Set(['sessions.open', 'sessions.messages']);
 // Polling and status reads that do not count as using a project: the
-// sidebar and pending-input polls must not keep an idle daemon running.
-const PASSIVE_COMMANDS = new Set(['sessions.list', 'sessions.pendingInput', 'sessions.sendReceipt']);
+// sidebar and pending-input polls must not keep an idle daemon running, and
+// asking whether a chat still needs a title is not project use either.
+const PASSIVE_COMMANDS = new Set(['sessions.list', 'sessions.pendingInput', 'sessions.sendReceipt', 'sessions.titleSource']);
 const REASON_PATTERN = /^[A-Z][A-Z0-9_]{1,63}$/;
 const GIT_PROJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const DEFAULT_IDLE_STOP_MS = 10 * 60_000;
