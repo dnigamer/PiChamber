@@ -37,6 +37,7 @@ const createHarness = ({
   piSettings = { smallModel: { providerId: 'provider', modelId: 'small' } },
   generate,
   maxQueue,
+  isLive,
 } = {}) => {
   const requests = [];
   const generated = [];
@@ -50,6 +51,7 @@ const createHarness = ({
       onEvent = options.onEvent;
       return () => {};
     },
+    ...(isLive ? { isLive } : {}),
   };
   const daemonPool = createPiDaemonPool({ getMainRuntime: () => runtime });
   const titler = createSessionAutoTitler({
@@ -234,6 +236,39 @@ describe('createSessionAutoTitler', () => {
     expect(harness.calls('sessions.rename')).toHaveLength(1);
 
     await harness.titler.stop();
+  });
+
+  it('probes nothing once the daemon the frame arrived on is no longer live', async () => {
+    const warn = captureWarns();
+    let live = true;
+    const harness = createHarness({ isLive: () => live });
+    try {
+      await harness.titler.start();
+      harness.emit(userPrompt(1));
+
+      // The daemon idles out (or is replaced) between the prompt and its
+      // settle, and the settle frame still reaches this connection. A probe
+      // would start the stopped project daemon again, which a title tracker
+      // must never cause, so this attempt is skipped instead of spent.
+      live = false;
+      harness.emit(settle(2));
+      await flush();
+
+      expect(harness.calls('sessions.titleSource')).toEqual([]);
+      expect(harness.generated).toEqual([]);
+      expect(warn).not.toHaveBeenCalled();
+
+      // Skipping released the pending marker and spent nothing, so the same
+      // chat is still titled once its daemon is live again.
+      live = true;
+      harness.emit(settle(3));
+      await flush();
+      expect(harness.calls('sessions.titleSource')).toHaveLength(1);
+      expect(harness.generated).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+      await harness.titler.stop();
+    }
   });
 
   it('starts only one eligibility probe for a chat', async () => {

@@ -763,8 +763,13 @@ describe('Pi routes for sandboxed projects', () => {
     await ctx.tick(9_000);
     expect(ctx.launched[0].stopped).toBe(false);
 
-    // The title titler follows the pool, so it only ever reaches a running
-    // daemon; the probe is passive and does not postpone the idle stop.
+    // Two things keep the titler off a stopped project daemon: `live()`
+    // leaves a non-running project runtime out, so the titler never follows
+    // it, and the titler re-checks `isLive()` before its probe. This test
+    // pins the first (through the runtime it takes from the pool) and the
+    // passive classification; `session-auto-title.test.js` pins the second.
+    // A `forDirectory()` caller can still reach a stopped runtime, and any
+    // command asked through it starts the daemon.
     expect(await sandbox.runtime.request('sessions.titleSource', { sessionId: 's-1', directory: ctx.projectA }))
       .toEqual({ eligible: false });
     expect(ctx.launched).toHaveLength(1);
@@ -772,8 +777,9 @@ describe('Pi routes for sandboxed projects', () => {
 
     await ctx.tick(1_000);
     expect(ctx.launched[0].stopped).toBe(true);
-    // With the daemon stopped the probe has no runtime to be asked through,
-    // because the pool leaves a project daemon out while it is not running.
+    // With the daemon stopped, `live()` no longer lists it, so the titler's
+    // own runtime list cannot reach it; the probe itself was answered above
+    // while the daemon was still running.
     expect(ctx.pool.live().map((daemon) => daemon.key)).toEqual(['main']);
   });
 

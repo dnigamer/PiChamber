@@ -477,8 +477,17 @@ export async function startWebUiServer(options = {}) {
     .finally(() => {
       if (stopped) return undefined;
       // Titles are needed on web and mobile too, so the titler is not part of
-      // the Electron-only notification branch above.
-      return Promise.all([notificationWatcher?.start(), sessionAutoTitler?.start()]);
+      // the Electron-only notification branch above. Nobody awaits this
+      // chain, so each tracker's failed start warns a code instead of
+      // escaping as an unhandled rejection.
+      return Promise.all([
+        notificationWatcher?.start().catch((error) => {
+          console.warn(`[Notifications] watcher unavailable: ${error?.code ?? 'UNKNOWN'}`);
+        }),
+        sessionAutoTitler?.start().catch((error) => {
+          console.warn(`[session-titles] START_FAILED: ${error?.code ?? 'UNKNOWN'}`);
+        }),
+      ]);
     });
   const controller = {
     expressApp: app,

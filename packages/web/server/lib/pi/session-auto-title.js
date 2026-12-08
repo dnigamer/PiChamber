@@ -192,6 +192,11 @@ export const createSessionAutoTitler = ({
     try {
       const uiSettings = await readSettings(uiSettingsStore);
       if (stopped || uiSettings.autoSessionTitles === false) return;
+      // The daemon this frame arrived on can idle out (or be replaced) between
+      // the settle and this probe, and asking a stopped sandbox daemon for a
+      // title would start it again. Skipping spends nothing: the `finally`
+      // releases the pending mark, so a later settle still gets its probe.
+      if (runtime.isLive?.() === false) return;
       const source = await runtime.request('sessions.titleSource', { sessionId, directory });
       if (stopped) return;
       if (source?.eligible !== true || typeof source.prompt !== 'string' || typeof source.reply !== 'string') {
@@ -295,7 +300,16 @@ export const createSessionAutoTitler = ({
         // surface as an unhandled rejection instead of a warn.
         void sync().catch((error) => warn(codeOf(error, 'SYNC_FAILED')));
       });
-      await sync();
+      try {
+        await sync();
+      } catch (error) {
+        // Not started until the first sync succeeds: leaving the flag set here
+        // would make a retry a no-op on a tracker that never subscribed.
+        started = false;
+        unsubscribePool?.();
+        unsubscribePool = null;
+        throw error;
+      }
     },
     // Server shutdown is never held open by title generation: the in-flight
     // model call finishes or hits its own cap on its own, and a rename that
