@@ -9,7 +9,6 @@ import {
 import { readLastActiveSession } from './last-session-cache';
 import { getRuntimeKey } from '@/lib/runtime-switch';
 import { useConfigStore } from '@/stores/useConfigStore';
-import { deriveSessionTitle } from '@/lib/chat/deriveSessionTitle';
 import { isPiThinkingLevel } from '@/lib/pi/thinking';
 import type { PiModelRef, PiThinkingLevel } from '@/lib/pi/types';
 import { useSelectionStore } from './selection-store';
@@ -300,17 +299,9 @@ export async function materializeOpenDraftSession(
     null;
   const draftProjectId = draft.selectedProjectId ?? null;
 
-  // A slash-prefixed initial input never supplies the client-side title.
-  // Extension commands must leave the session unnamed until the first real
-  // conversation prompt; prompt templates, skills, and other slash inputs
-  // are titled authoritatively by the daemon after dispatch, which resolves
-  // the live registered-command catalog. Deriving here would race that
-  // catalog and could name an extension-configured session "/balance".
-  const derivedTitle =
-    draft.title ||
-    (selection.initialPrompt && !selection.initialPrompt.trimStart().startsWith('/')
-      ? deriveSessionTitle(selection.initialPrompt)
-      : undefined);
+  // A fresh chat is created unnamed so a generated title can replace the
+  // derived one; only a title the user typed comes from here.
+  const derivedTitle = draft.title || undefined;
 
   // The draft session started while this draft was open becomes this
   // session, keeping what its extensions' composer controls did. Without one
