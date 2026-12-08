@@ -208,6 +208,7 @@ function connectClient(endpoint) {
 
   return {
     socket,
+    messages,
     async authenticate(value = credential, { sessionId, fromSequence, streamEpoch } = {}) {
       await new Promise((resolve, reject) => {
         socket.once('connect', resolve);
@@ -731,18 +732,34 @@ describe('Pi session daemon spike', () => {
     const root = await mkdtemp(join(tmpdir(), 'pichamber-pi-daemon-'));
     const endpoint = testDaemonEndpoint(root);
     const persistedSessionFile = join(root, 'persisted.jsonl');
+    const namedSessionFile = join(root, 'named.jsonl');
     await writeFile(persistedSessionFile, `{"type":"session","id":"pi-session-persisted","cwd":"${root}"}\n`);
+    await writeFile(namedSessionFile, `{"type":"session","id":"pi-session-named","cwd":"${root}"}\n`);
     const activeRuntime = new FakeRuntime({ cwd: root, session: new FakeSession('pi-session-active') });
+    // A second session on its own runtime stays unnamed, so a guarded rename
+    // has something to write.
+    const freshRuntime = new FakeRuntime({ cwd: root, session: new FakeSession('pi-session-fresh') });
+    freshRuntime.newSession = async () => ({ cancelled: false });
+    const runtimes = [activeRuntime, freshRuntime];
     const renamed = [];
     daemon = createSessionDaemon({
       endpoint,
       credential,
       cwd: root,
-      createRuntime: async () => activeRuntime,
+      createRuntime: async () => runtimes.shift(),
       listSessions: async () => [{
         path: persistedSessionFile,
         id: 'pi-session-persisted',
         cwd: root,
+        created: new Date('2026-01-01T00:00:00.000Z'),
+        modified: new Date('2026-01-01T00:00:01.000Z'),
+        messageCount: 1,
+        firstMessage: 'stored',
+      }, {
+        path: namedSessionFile,
+        id: 'pi-session-named',
+        cwd: root,
+        name: 'Stored title',
         created: new Date('2026-01-01T00:00:00.000Z'),
         modified: new Date('2026-01-01T00:00:01.000Z'),
         messageCount: 1,
@@ -756,12 +773,38 @@ describe('Pi session daemon spike', () => {
     await client.authenticate();
     await client.request('sessions.create', { cwd: root });
     const activeUpdated = client.next((frame) => frame.event === 'session.updated' && frame.payload?.title === 'Active title');
-    await expect(client.request('sessions.rename', { sessionId: 'pi-session-new', title: '  Active title  ' })).resolves.toMatchObject({ result: {} });
+    await expect(client.request('sessions.rename', { sessionId: 'pi-session-new', title: '  Active title  ' })).resolves.toMatchObject({ result: { renamed: true } });
     await expect(activeUpdated).resolves.toMatchObject({ payload: { sessionId: 'pi-session-new', title: 'Active title' } });
     // Renames of a resident session go through Pi so extensions observe them.
     expect(activeRuntime.session.names).toEqual(['Active title']);
     expect(activeRuntime.session.extensionEvents).toEqual([{ type: 'session_info_changed', name: 'Active title' }]);
-    await expect(client.request('sessions.rename', { sessionId: 'pi-session-persisted', title: 'Persisted title' })).resolves.toMatchObject({ result: {} });
+    const activeTitlesPublished = () => client.messages
+      .filter((frame) => frame.kind === 'event' && frame.event === 'session.updated' && frame.payload?.sessionId === 'pi-session-new')
+      .map((frame) => frame.payload.title);
+    expect(activeTitlesPublished()).toEqual(['Active title']);
+
+    // A guarded rename of a named session is a no-op: no Pi write, no
+    // extension event, no `session.updated`.
+    await expect(client.request('sessions.rename', {
+      sessionId: 'pi-session-new', title: 'Generated', onlyIfUnnamed: true,
+    })).resolves.toMatchObject({ result: { renamed: false } });
+    expect(activeRuntime.session.names).toEqual(['Active title']);
+    expect(activeRuntime.session.extensionEvents).toEqual([{ type: 'session_info_changed', name: 'Active title' }]);
+    expect(activeTitlesPublished()).toEqual(['Active title']);
+
+    // A fresh unnamed session accepts the guarded rename.
+    await client.request('sessions.create', { cwd: root });
+    await expect(client.request('sessions.rename', {
+      sessionId: 'pi-session-fresh', title: 'Generated', onlyIfUnnamed: true,
+    })).resolves.toMatchObject({ result: { renamed: true } });
+    expect(freshRuntime.session.names).toEqual(['Generated']);
+
+    await expect(client.request('sessions.rename', { sessionId: 'pi-session-persisted', title: 'Persisted title' })).resolves.toMatchObject({ result: { renamed: true } });
+    expect(renamed).toEqual([{ sessionFile: persistedSessionFile, title: 'Persisted title' }]);
+    // A guarded rename of a named non-resident session writes nothing either.
+    await expect(client.request('sessions.rename', {
+      sessionId: 'pi-session-named', title: 'Generated', onlyIfUnnamed: true,
+    })).resolves.toMatchObject({ result: { renamed: false } });
     expect(renamed).toEqual([{ sessionFile: persistedSessionFile, title: 'Persisted title' }]);
     await client.close();
   });

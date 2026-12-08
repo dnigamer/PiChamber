@@ -1874,10 +1874,17 @@ export function createSessionDaemon({
       if (typeof activeRuntime.session.setSessionName !== 'function') {
         throw new SessionDaemonProtocolError('INVALID_SESSION', 'Pi returned an invalid active session.');
       }
+      // A guarded rename is a check-and-write on the name the resident
+      // SessionManager already owns, including a rename not yet flushed to
+      // disk. Refusing here writes nothing and publishes nothing.
+      const liveName = activeRuntime.session.sessionManager?.getSessionName?.();
+      if (payload.onlyIfUnnamed === true && typeof liveName === 'string' && liveName.trim().length > 0) {
+        return { renamed: false };
+      }
       // Pi appends `session_info` and emits `session_info_changed` to
       // listeners and extensions; the subscriber publishes `session.updated`.
       activeRuntime.session.setSessionName(title);
-      return;
+      return { renamed: true };
     }
 
     await validatePiSessionJsonlDirectory({ cwd: targetDir, agentDir });
@@ -1886,9 +1893,15 @@ export function createSessionDaemon({
     if (typeof target?.path !== 'string' || target.path.length === 0) {
       throw new SessionDaemonProtocolError('INVALID_SESSION', 'The Pi session does not exist.');
     }
+    // The listed name is what a guarded rename must not overwrite. Checked
+    // before the transcript read and the append, so a refusal writes nothing.
+    if (payload.onlyIfUnnamed === true && typeof target.name === 'string' && target.name.trim().length > 0) {
+      return { renamed: false };
+    }
     await validatePiSessionJsonlFile(target.path);
     renamePersistedSession({ sessionFile: target.path, title, cwd: targetDir });
     publish('session.updated', { title: redactAttachmentPaths(title) }, sessionId, targetDir);
+    return { renamed: true };
   };
 
   // One field of title material: redacted, without attachment references, and
@@ -5751,8 +5764,8 @@ export function createSessionDaemon({
         return;
       }
       case 'sessions.rename': {
-        await renameSession(message.payload);
-        writeFrame(socket, { protocolVersion: PROTOCOL_VERSION, kind: 'response', requestId: message.requestId, result: {} });
+        const result = await renameSession(message.payload);
+        writeFrame(socket, { protocolVersion: PROTOCOL_VERSION, kind: 'response', requestId: message.requestId, result });
         return;
       }
       case 'sessions.discardDraft': {
