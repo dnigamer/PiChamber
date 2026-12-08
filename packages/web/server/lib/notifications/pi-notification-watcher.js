@@ -1,3 +1,5 @@
+import { createDaemonConnection } from '../pi/daemon-connection.js';
+
 const notificationPayload = (event, kind, title) => ({
   title: kind === 'error' ? 'Work failed' : 'Work completed',
   body: title || 'Open PiChamber to review the session.',
@@ -67,60 +69,6 @@ export const createPiNotificationTracker = ({ emit }) => {
   };
 
   return { accept };
-};
-
-// One daemon's subscription: its own replay cursor (sequence and stream
-// epoch are per daemon), retry timer, and close. A subscription that
-// resolves after `close()` is closed at once.
-const createDaemonConnection = ({ runtime, retryMs, onEvent }) => {
-  let closed = false;
-  let closeSubscription = null;
-  let retryTimer = null;
-  let fromSequence;
-  let streamEpoch;
-
-  const scheduleReconnect = () => {
-    if (closed || retryTimer) return;
-    closeSubscription?.();
-    closeSubscription = null;
-    retryTimer = setTimeout(() => {
-      retryTimer = null;
-      void connect();
-    }, retryMs);
-  };
-
-  const connect = async () => {
-    if (closed) return;
-    try {
-      closeSubscription?.();
-      closeSubscription = null;
-      const close = await runtime.subscribe({
-        ...(Number.isSafeInteger(fromSequence) && streamEpoch ? { fromSequence, streamEpoch } : {}),
-        onEvent: (event) => {
-          if (typeof event.streamEpoch === 'string') streamEpoch = event.streamEpoch;
-          if (Number.isSafeInteger(event.sequence)) fromSequence = event.sequence;
-          onEvent(event);
-        },
-        onError: scheduleReconnect,
-      });
-      if (closed) close?.();
-      else closeSubscription = close;
-    } catch {
-      scheduleReconnect();
-    }
-  };
-
-  return {
-    runtime,
-    connect,
-    close: () => {
-      closed = true;
-      if (retryTimer) clearTimeout(retryTimer);
-      retryTimer = null;
-      closeSubscription?.();
-      closeSubscription = null;
-    },
-  };
 };
 
 /**
