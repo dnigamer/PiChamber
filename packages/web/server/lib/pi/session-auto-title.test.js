@@ -56,14 +56,15 @@ const createHarness = ({
     daemonPool,
     uiSettingsStore: { read: async () => uiSettings },
     settingsStore: { read: async () => piSettings },
-    generate: generate ?? (async (args) => {
+    generate: async (args) => {
       generated.push(args);
-      return { text: 'Login crash fix' };
-    }),
+      return generate ? generate(args) : { text: 'Login crash fix' };
+    },
     ...(maxQueue === undefined ? {} : { maxQueue }),
   });
   return {
     titler,
+    pool: daemonPool,
     requests,
     generated,
     emit: (frame) => onEvent?.(frame),
@@ -198,6 +199,127 @@ describe('createSessionAutoTitler', () => {
     await harness.titler.stop();
   });
 
+  it('leaves a pending attempt alone when a user prompt arrives mid-flight', async () => {
+    const pending = [];
+    const harness = createHarness({
+      generate: () => new Promise((resolve) => { pending.push(resolve); }),
+    });
+    await harness.titler.start();
+
+    harness.emit(userPrompt(1));
+    harness.emit(settle(2));
+    await flush();
+    expect(pending).toHaveLength(1);
+
+    // The next prompt lands while the first model call is still unresolved,
+    // then the chat settles again. Both frames belong to the same attempt.
+    harness.emit(userPrompt(3));
+    await flush();
+    harness.emit(settle(4));
+    await flush();
+
+    expect(harness.calls('sessions.titleSource')).toHaveLength(1);
+    expect(harness.generated).toHaveLength(1);
+    expect(pending).toHaveLength(1);
+
+    pending[0]({ text: 'Login crash fix' });
+    await flush();
+
+    // One chat, one model call, one rename — the prompt re-armed nothing. The
+    // settle after the attempt finished must not start a second call either.
+    harness.emit(settle(5));
+    await flush();
+
+    expect(harness.generated).toHaveLength(1);
+    expect(harness.calls('sessions.rename')).toHaveLength(1);
+
+    await harness.titler.stop();
+  });
+
+  it('starts only one eligibility probe for a chat', async () => {
+    const probes = [];
+    const harness = createHarness({
+      respond: (command) => {
+        if (command === 'sessions.titleSource') return new Promise((resolve) => { probes.push(resolve); });
+        return defaultRespond(command);
+      },
+    });
+    await harness.titler.start();
+
+    harness.emit(userPrompt(1));
+    harness.emit(settle(2));
+    await flush();
+    expect(probes).toHaveLength(1);
+
+    // A settle while the probe is still open belongs to the same attempt, so
+    // it must not open a second one.
+    harness.emit(settle(3));
+    await flush();
+    expect(probes).toHaveLength(1);
+
+    probes[0]({ eligible: false });
+    await flush();
+    expect(harness.generated).toEqual([]);
+    expect(harness.calls('sessions.rename')).toEqual([]);
+
+    await harness.titler.stop();
+  });
+
+  it('forgets a deleted session instead of keeping its bookkeeping forever', async () => {
+    const harness = createHarness();
+    await harness.titler.start();
+
+    harness.emit(userPrompt(1));
+    harness.emit(settle(2));
+    await flush();
+    expect(harness.calls('sessions.titleSource')).toHaveLength(1);
+    expect(harness.generated).toHaveLength(1);
+
+    harness.emit(raw('session.deleted', 3, {}));
+    await flush();
+
+    // The prompt mark is gone, so a settle alone no longer looks like a chat
+    // that needs a title.
+    harness.emit(settle(4));
+    await flush();
+    expect(harness.calls('sessions.titleSource')).toHaveLength(1);
+
+    // Nor does the spent attempt survive: a chat that reuses the id starts
+    // clean, so its own in-flight turn settles into one fresh attempt.
+    harness.emit(raw('session.snapshot', 5, { lifecycle: 'busy' }));
+    harness.emit(settle(6));
+    await flush();
+    expect(harness.calls('sessions.titleSource')).toHaveLength(2);
+    expect(harness.generated).toHaveLength(2);
+
+    await harness.titler.stop();
+  });
+
+  it('warns instead of rejecting when a pool sync fails', async () => {
+    const harness = createHarness();
+    await harness.titler.start();
+    const warn = captureWarns();
+    try {
+      // A daemon that appears after start() is synced from the pool's change
+      // listener, which nobody awaits: a throw there must not escape as an
+      // unhandled rejection.
+      harness.pool.register('proj', {
+        runtime: {
+          request: async () => ({}),
+          subscribe: async () => () => {},
+          isLive: () => { throw new Error('pool exploded'); },
+        },
+        directories: ['/proj'],
+      });
+      await flush();
+
+      expect(warn.mock.calls.map(([entry]) => entry)).toEqual(['[session-titles] SYNC_FAILED']);
+    } finally {
+      warn.mockRestore();
+      await harness.titler.stop();
+    }
+  });
+
   it('skips everything when the preference is off', async () => {
     const harness = createHarness({ uiSettings: { autoSessionTitles: false } });
     await harness.titler.start();
@@ -262,6 +384,13 @@ describe('createSessionAutoTitler', () => {
   it('survives a generator throw and a generator timeout without renaming', async () => {
     const warn = captureWarns();
     const harness = createHarness({
+      // s2's chat text is the one that makes the provider time out, so the
+      // two failures the test names are actually exercised.
+      respond: (command, payload) => {
+        if (command !== 'sessions.titleSource') return defaultRespond(command);
+        if (payload.sessionId === 's2') return { eligible: true, prompt: 'wait for the timeout', reply: 'r' };
+        return { eligible: true, prompt: 'p', reply: 'r' };
+      },
       generate: async ({ prompt }) => {
         if (prompt.includes('timeout')) {
           const error = new Error('Small-model generation timed out');
@@ -280,7 +409,10 @@ describe('createSessionAutoTitler', () => {
       await flush();
 
       expect(harness.calls('sessions.rename')).toEqual([]);
-      expect(warn).toHaveBeenCalledTimes(2);
+      expect(warn.mock.calls.map(([entry]) => entry)).toEqual([
+        '[session-titles] GENERATE_FAILED',
+        '[session-titles] GENERATE_TIMEOUT',
+      ]);
 
       await harness.titler.stop();
     } finally {

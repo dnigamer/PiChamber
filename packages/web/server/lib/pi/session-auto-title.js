@@ -16,7 +16,7 @@ import { generateWithSmallModel } from './small-model-generation.js';
  * `console.warn('[session-titles] <CODE>')` with no prompt or reply text. The
  * two texts leave this module only as the single `generate` argument, and a
  * chat is attempted at most once per server lifetime until a later user
- * prompt re-arms it.
+ * prompt re-arms it — and never while that attempt is still pending.
  */
 
 const TITLE_MAX_LENGTH = 60;
@@ -116,14 +116,16 @@ export const createSessionAutoTitler = ({
   let unsubscribePool = null;
   const connections = new Map();
   // `sawPrompt` — a user prompt was seen, so a settle may want a title.
-  // `queued` — an eligibility probe or a queued/in-flight model call is
-  //   spending this chat's turn.
   // `attempted` — an eligibility answer or a generation was already spent.
-  // A trigger needs `sawPrompt` and neither of the others; a later user
-  // prompt clears both, which is what re-arms exactly one more attempt.
+  // `pending` — an attempt is live: a probe in flight, or a model call queued
+  //   or running. It is the only marker that says an attempt has not finished,
+  //   so a job sitting in `queue` is still pending here.
+  // A trigger needs `sawPrompt` and neither of the others. A later user prompt
+  // re-arms a *finished* attempt (it clears `attempted`); a pending one is left
+  // alone, because its own settle would otherwise become a second model call.
   const sawPrompt = new Set();
-  const queued = new Set();
   const attempted = new Set();
+  const pending = new Set();
   const queue = [];
   let draining = false;
 
@@ -164,7 +166,7 @@ export const createSessionAutoTitler = ({
     } catch (error) {
       warn(codeOf(error, 'JOB_FAILED'));
     } finally {
-      queued.delete(sessionId);
+      pending.delete(sessionId);
     }
   };
 
@@ -185,6 +187,7 @@ export const createSessionAutoTitler = ({
   // model call is ever queued. `eligible: false` spends the attempt and no
   // queue slot; an overflowed job spends neither, so a later prompt retries.
   const beginAttempt = async ({ sessionId, directory, runtime }) => {
+    let enqueued = false;
     try {
       const uiSettings = await readSettings(uiSettingsStore);
       if (stopped || uiSettings.autoSessionTitles === false) return;
@@ -200,19 +203,22 @@ export const createSessionAutoTitler = ({
       }
       attempted.add(sessionId);
       queue.push({ sessionId, directory, runtime, prompt: source.prompt, reply: source.reply });
+      enqueued = true;
       void drain();
     } catch (error) {
       warn(codeOf(error, 'ELIGIBILITY_FAILED'));
     } finally {
-      queued.delete(sessionId);
+      // A queued job stays pending until its rename settles; an attempt that
+      // ends here has no job to release the mark, so it releases it now.
+      if (!enqueued) pending.delete(sessionId);
     }
   };
 
   const trigger = (sessionId, directory, runtime) => {
     if (stopped) return;
-    if (!sawPrompt.has(sessionId) || queued.has(sessionId) || attempted.has(sessionId)) return;
+    if (!sawPrompt.has(sessionId) || pending.has(sessionId) || attempted.has(sessionId)) return;
     if (typeof directory !== 'string' || directory.length === 0) return;
-    queued.add(sessionId);
+    pending.add(sessionId);
     void beginAttempt({ sessionId, directory, runtime });
   };
 
@@ -230,8 +236,19 @@ export const createSessionAutoTitler = ({
     if (name === 'assistant.message.start') {
       if (payload.role !== 'user') return;
       sawPrompt.add(sessionId);
+      // The chat moved on, so the next settle may spend one more attempt — but
+      // only once the attempt that is live now is over. Clearing `attempted`
+      // under a pending attempt would let that attempt's own settle start a
+      // second model call for the same chat.
+      if (!pending.has(sessionId)) attempted.delete(sessionId);
+      return;
+    }
+    // Nothing outlives the chat it describes: without this, a long-lived
+    // server keeps a few strings per chat it ever saw a prompt for.
+    if (name === 'session.deleted') {
+      sawPrompt.delete(sessionId);
       attempted.delete(sessionId);
-      queued.delete(sessionId);
+      pending.delete(sessionId);
       return;
     }
     if (name === 'session.snapshot') {
@@ -272,7 +289,11 @@ export const createSessionAutoTitler = ({
     start: async () => {
       if (stopped || started) return;
       started = true;
-      unsubscribePool = daemonPool.onChange(() => { void sync(); });
+      unsubscribePool = daemonPool.onChange(() => {
+        // Nobody awaits this, so a throwing `live()` or `connect()` would
+        // surface as an unhandled rejection instead of a warn.
+        void sync().catch((error) => warn(codeOf(error, 'SYNC_FAILED')));
+      });
       await sync();
     },
     // Server shutdown is never held open by title generation: the in-flight
