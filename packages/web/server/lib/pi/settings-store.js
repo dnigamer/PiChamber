@@ -122,6 +122,13 @@ export const PI_DEFAULT_RETRY_LIMIT = DEFAULT_RETRY_LIMIT;
 export const PI_MIN_RETRY_LIMIT = MIN_RETRY_LIMIT;
 export const PI_MAX_RETRY_LIMIT = MAX_RETRY_LIMIT;
 
+/**
+ * The model a PiChamber utility text task uses: the configured small model,
+ * then the default model, then none. Returns the stored model object as-is;
+ * callers report an unconfigured utility model themselves.
+ */
+export const resolveUtilityModel = (settings) => settings?.smallModel ?? settings?.defaultModel ?? null;
+
 export const createPiSettingsStore = ({ file = join(resolvePiChamberDataDir(), 'pi', 'settings.json') } = {}) => {
   let writeChain = Promise.resolve();
 

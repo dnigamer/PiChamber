@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import { createPiSettingsStore } from './settings-store.js';
+import { createPiSettingsStore, resolveUtilityModel } from './settings-store.js';
 
 describe('Pi settings sidecar', () => {
   it('round-trips PiChamber defaults without mixing them into Pi settings', async () => {
@@ -28,6 +28,16 @@ describe('Pi settings sidecar', () => {
     await expect(store.read()).resolves.toMatchObject({ defaultThinkingByModel: { 'provider/model': 'high' } });
     await expect(store.read()).resolves.not.toHaveProperty('defaultThinking');
     await expect(readFile(piSettings, 'utf8')).resolves.toBe(JSON.stringify({ defaultProvider: 'pi-owned' }));
+  });
+
+  it('resolves the utility model from the small model, then the default model, then null', () => {
+    const small = { providerId: 'provider', modelId: 'small' };
+    const fallback = { providerId: 'provider', modelId: 'model' };
+    expect(resolveUtilityModel({ smallModel: small, defaultModel: fallback })).toBe(small);
+    expect(resolveUtilityModel({ defaultModel: fallback })).toBe(fallback);
+    expect(resolveUtilityModel({ version: 1 })).toBeNull();
+    expect(resolveUtilityModel(null)).toBeNull();
+    expect(resolveUtilityModel(undefined)).toBeNull();
   });
 
   it('keeps malformed sidecar state explicit rather than treating it as defaults', async () => {

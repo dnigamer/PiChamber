@@ -52,7 +52,7 @@ const PORTABLE_FIELDS = new Set([
   'responseStyleEnabled', 'responseStylePreset', 'responseStyleCustomInstructions',
   'draftStarters', 'draftStartersVisible', 'draftStartersScheduleTaskAdded', 'draftWallpaper', 'draftWallpaperMotion',
   'draftWallpaperPicture', 'draftWallpaperInSessions', 'draftWallpaperImageVersion',
-  'autoCreateWorktree', 'globalBehaviorPrompt', 'skillCatalogs', 'messageStreamTransport',
+  'autoCreateWorktree', 'autoSessionTitles', 'globalBehaviorPrompt', 'skillCatalogs', 'messageStreamTransport',
 ]);
 
 // These values describe one host or device. Secrets are local too, so they can

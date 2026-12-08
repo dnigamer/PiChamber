@@ -318,6 +318,38 @@ describe('Pi UI settings store', () => {
     await expect(store.read()).resolves.toMatchObject({ notifyOnInputNeeded: true });
   });
 
+  it('round-trips autoSessionTitles and keeps it absent when never set', async () => {
+    const { file, store } = await makeStore();
+
+    await expect(store.write({ autoSessionTitles: false })).resolves.toMatchObject({ autoSessionTitles: false });
+    await expect(store.read()).resolves.toMatchObject({ autoSessionTitles: false });
+    await expect(store.write({ autoSessionTitles: true })).resolves.toMatchObject({ autoSessionTitles: true });
+    await expect(store.read()).resolves.toMatchObject({ autoSessionTitles: true });
+    expect(await readJson(file)).toEqual({
+      __pichamberSettingsScope: 'portable-v1',
+      autoSessionTitles: true,
+      ...NEW_INSTALL_RETENTION,
+    });
+
+    // A portable file written before this field existed reads it as absent:
+    // readers treat absence as on, and nothing writes that default into the file.
+    const older = await makeStore();
+    await writeFile(older.file, JSON.stringify({
+      __pichamberSettingsScope: 'portable-v1',
+      themeId: 'nord',
+      ...RETENTION_OFF,
+    }));
+    await expect(older.store.read()).resolves.toEqual({
+      themeId: 'nord',
+      ...RETENTION_OFF,
+    });
+    expect(await readJson(older.file)).toEqual({
+      __pichamberSettingsScope: 'portable-v1',
+      themeId: 'nord',
+      ...RETENTION_OFF,
+    });
+  });
+
   it('preserves failure behavior for malformed and oversized payloads', async () => {
     const { file, store } = await makeStore();
     await writeFile(file, '{broken');

@@ -14,7 +14,7 @@ import {
 } from '../package-manager.js';
 import { listPiCustomThemes } from './custom-themes.js';
 import { readUpdateJob } from '../update-job-store.js';
-import { createPiSettingsStore } from './settings-store.js';
+import { createPiSettingsStore, resolveUtilityModel } from './settings-store.js';
 import { isPiThinkingLevel } from './thinking-levels.js';
 import { createPiSessionFoldersStore } from './session-folders-store.js';
 import { createPiSessionShelfStore } from './session-shelf-store.js';
@@ -1906,7 +1906,7 @@ export const registerPiRuntimeRoutes = (app, {
     }
     try {
       const settings = await settingsStore.read();
-      const model = settings.smallModel ?? settings.defaultModel;
+      const model = resolveUtilityModel(settings);
       const result = await smallModelGenerator({
         directory,
         model,
