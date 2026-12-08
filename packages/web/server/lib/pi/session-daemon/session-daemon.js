@@ -94,6 +94,21 @@ const textFromContent = (content) => (
     : ''
 );
 
+// An attachment reference carries no meaning in a title. `deriveSessionTitle`
+// drops it from a displayed title; title material drops it before a model
+// reads it.
+const attachmentReferencePattern = /\[(?:attachment|file|image|audio|video):[^\]]*\]/gi;
+
+// One line of title material, capped on a word boundary so a truncated prompt
+// or reply never ends in the middle of a word.
+const capTitleText = (text, max = 2000) => {
+  const collapsed = text.replace(/\s+/g, ' ').trim();
+  if (collapsed.length <= max) return collapsed;
+  const cut = collapsed.slice(0, max);
+  const boundary = cut.lastIndexOf(' ');
+  return (boundary > 0 ? cut.slice(0, boundary) : cut).trimEnd();
+};
+
 // Marker so pi extensions can detect PiChamber without an extra dependency.
 // Extensions should use optional detection, e.g.:
 //   const marker = (globalThis as any).__PICHAMBER__;
@@ -705,7 +720,7 @@ export function createSessionDaemon({
     const cleaned = text
       .replace(/```[\s\S]*?```/g, ' ')
       .replace(/`[^`]+`/g, ' ')
-      .replace(/\[(?:attachment|file|image|audio|video):[^\]]*\]/gi, ' ')
+      .replace(attachmentReferencePattern, ' ')
       .replace(/@\S+/g, ' ')
       .replace(/^[#>\s*\-+]+/gm, '');
     const lines = cleaned.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.length > 0);
@@ -1699,6 +1714,7 @@ export function createSessionDaemon({
       case 'extensions.draft':
       case 'sessions.open':
       case 'sessions.messages':
+      case 'sessions.titleSource':
       case 'sessions.tree':
       case 'sessions.navigate':
       case 'sessions.fork':
@@ -1873,6 +1889,31 @@ export function createSessionDaemon({
     await validatePiSessionJsonlFile(target.path);
     renamePersistedSession({ sessionFile: target.path, title, cwd: targetDir });
     publish('session.updated', { title: redactAttachmentPaths(title) }, sessionId, targetDir);
+  };
+
+  // One field of title material: redacted, without attachment references, and
+  // capped, so no path and no unbounded text crosses the socket.
+  const titleSourceText = (content) => capTitleText(
+    redactAttachmentPaths(textFromContent(content)).replace(attachmentReferencePattern, ' '),
+  );
+
+  // Title material for the server's auto-title queue. A session that already
+  // has a name, has no user prompt, or has no assistant text after it is not
+  // eligible; only the first assistant reply counts.
+  const titleSourceFor = (activeRuntime) => {
+    const session = activeRuntime?.session;
+    const name = session?.sessionManager?.getSessionName?.();
+    if (typeof name === 'string' && name.trim().length > 0) return { eligible: false };
+    const messages = Array.isArray(session?.messages) ? session.messages : [];
+    const promptIndex = messages.findIndex((message) => message?.role === 'user');
+    if (promptIndex === -1) return { eligible: false };
+    const prompt = titleSourceText(messages[promptIndex].content);
+    if (prompt.length === 0) return { eligible: false };
+    const replyMessage = messages.slice(promptIndex + 1).find((message) => (
+      message?.role === 'assistant' && textFromContent(message.content).trim().length > 0
+    ));
+    if (!replyMessage) return { eligible: false };
+    return { eligible: true, prompt, reply: titleSourceText(replyMessage.content) };
   };
 
   // Deletion passes `allowRemovedDirectory`: a session whose folder has since
@@ -5197,7 +5238,7 @@ export function createSessionDaemon({
               // responses stamp it so clients can reject stale-epoch data.
               'events.streamEpoch',
               'runtime.claim', 'runtime.shutdown',
-              'projects.list', 'projects.select', 'sessions.list', 'sessions.create', 'sessions.open', 'sessions.messages', 'sessions.readPersisted', 'sessions.rename', 'sessions.delete',
+              'projects.list', 'projects.select', 'sessions.list', 'sessions.create', 'sessions.open', 'sessions.messages', 'sessions.readPersisted', 'sessions.rename', 'sessions.titleSource', 'sessions.delete',
               'sessions.tree', 'sessions.navigate', 'sessions.fork', 'sessions.clone', 'sessions.prompt',
               'sessions.steer', 'sessions.followUp', 'sessions.sendReceipt', 'sessions.pendingInput', 'sessions.abort', 'sessions.setModel',
               'sessions.setThinking', 'sessions.discardDraft', 'sessions.compact', 'sessions.bash', 'sessions.abortBash', 'sessions.release', 'engines.list', 'providers.list', 'providers.refresh', 'providers.config.get', 'providers.models.set', 'providers.models.add', 'providers.status', 'providers.hosts', 'providers.oauth.refresh', 'providers.login',
@@ -5663,6 +5704,25 @@ export function createSessionDaemon({
         writeDetailResponse(socket, message.requestId, {
           ...detail,
           hasMoreBefore: detail.hasMoreBefore === true,
+        });
+        return;
+      }
+      case 'sessions.titleSource': {
+        // A session that cannot be activated (no resident runtime, no session
+        // file) answers `eligible: false` like an ineligible one: the caller
+        // treats both the same, and a queued title attempt must never surface
+        // as a protocol error.
+        let activeRuntime;
+        try {
+          activeRuntime = await activateSession(message.payload?.sessionId, message.payload?.directory || message.payload?.cwd);
+        } catch {
+          activeRuntime = undefined;
+        }
+        writeFrame(socket, {
+          protocolVersion: PROTOCOL_VERSION,
+          kind: 'response',
+          requestId: message.requestId,
+          result: activeRuntime ? titleSourceFor(activeRuntime) : { eligible: false },
         });
         return;
       }
